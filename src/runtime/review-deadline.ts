@@ -94,12 +94,15 @@ export function reviewDeadlineResult(
   accepted: GoalSubmission | undefined,
   retained: GoalSubmission | undefined,
   models: readonly ReviewModelUsage[],
+  mcpServersConfigured = false,
 ): GoalResult {
   if (accepted !== undefined)
     return acceptedSubmissionResult(
       goal,
       accepted,
-      { checked: false, failures: "" },
+      mcpServersConfigured
+        ? { checked: false, failures: "", error: "not verified before the review deadline" }
+        : { checked: false, failures: "" },
       models,
       false,
     );

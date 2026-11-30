@@ -19,6 +19,7 @@ import type {
   ReviewConfig,
   ReviewFinding,
 } from "../src/lib/types.js";
+import { withheldFindingKey } from "../src/lib/verification-summary.js";
 import {
   MAX_VERIFIED_FINDINGS,
   VERIFICATION_BATCH_SIZE,
@@ -259,17 +260,21 @@ test("keeps confirmed, uncertain, and medium-confidence refuted findings", async
     ),
   );
   assert.ok(results.every((verification) => !withholdsFinding(verification)));
-  assert.equal(
-    withholdsFinding({
-      finding: located(4),
-      status: "completed",
-      verdict: "refuted",
-      confidence: "medium",
-      readCitedFile: true,
-      elapsedMs: 1,
-    }),
-    false,
-  );
+  for (const [confidence, readCitedFile] of [
+    ["medium", true],
+    ["high", false],
+  ] as const)
+    assert.equal(
+      withholdsFinding({
+        finding: located(4),
+        status: "completed",
+        verdict: "refuted",
+        confidence,
+        readCitedFile,
+        elapsedMs: 1,
+      }),
+      false,
+    );
   assert.deepEqual(results[0]?.tokenUsage, {
     models: [
       {
@@ -458,6 +463,7 @@ test("verifies at most 25 located findings in batches of five and counts the res
     {
       severity: "MODERATE",
       title: "Finding 1",
+      body: "**Why it matters:** The guard is missing.\n\n**Fix:** Add the guard.",
       path: "src/file-1.ts",
       line: 1,
       rationale: "[REDACTED] guard",
@@ -554,6 +560,7 @@ test("withheld findings are removed after merging without changing completeness"
   const withheld = {
     severity: "MODERATE" as const,
     title: "Missing guard",
+    body: bodies["Missing guard"] ?? "",
     path: "src/a.ts",
     line: 1,
     rationale: "Guarded.",
@@ -597,6 +604,26 @@ test("withheld findings are removed after merging without changing completeness"
   );
   assert.deepEqual(onlyWithheld.findings, []);
   assert.equal(onlyWithheld.event, "COMMENT");
+  const sibling = {
+    ...finding("Missing guard", 1),
+    body: "**Why it matters:** Retries never stop after a timeout.\n\n**Fix:** Cap the retries.",
+  };
+  const siblings = aggregateReview(
+    context,
+    enabled,
+    files,
+    [goal([finding("Missing guard", 1), sibling])],
+    { verification: { withheld: [withheld], tokenUsage: [] } },
+  );
+  assert.deepEqual(
+    siblings.findings.map(({ body }) => body),
+    [sibling.body],
+    "Refuting one finding must not withhold a distinct finding with the same location and title.",
+  );
+  assert.notEqual(
+    withheldFindingKey({ path: "src/a.ts:1", line: 2, title: "Leak", body: "Body." }),
+    withheldFindingKey({ path: "src/a.ts", line: 1, title: "2:Leak", body: "Body." }),
+  );
   const disabled = { ...baseConfig, verifyFindings: false };
   assert.equal(reviewMarker(context, disabled), reviewMarker(context, baseConfig));
   assert.notEqual(reviewMarker(context, config), reviewMarker(context, baseConfig));

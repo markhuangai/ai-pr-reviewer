@@ -9,8 +9,9 @@ export function withheldFindingKey(finding: {
   readonly path?: string | undefined;
   readonly line?: number | undefined;
   readonly title: string;
+  readonly body: string;
 }): string {
-  return `${finding.path ?? ""}:${finding.line ?? ""}:${finding.title}`;
+  return JSON.stringify([finding.path ?? "", finding.line ?? "", finding.title, finding.body]);
 }
 
 export function verificationBodyLine(withheld: readonly WithheldFinding[] | undefined): string {

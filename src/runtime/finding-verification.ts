@@ -82,7 +82,8 @@ export function withholdsFinding(verification: FindingVerification): boolean {
   return (
     verification.status === "completed" &&
     verification.verdict === "refuted" &&
-    verification.confidence === "high"
+    verification.confidence === "high" &&
+    verification.readCitedFile
   );
 }
 
@@ -263,6 +264,7 @@ export async function verifyReviewFindings(input: VerifyReviewFindingsInput): Pr
   const withheld: WithheldFinding[] = verification.filter(withholdsFinding).map((result) => ({
     severity: result.finding.severity,
     title: result.finding.title,
+    body: result.finding.body,
     path: result.finding.path ?? "",
     line: result.finding.line ?? 0,
     rationale: redact(result.rationale ?? "", secrets).slice(0, MAX_PUBLISHED_RATIONALE_LENGTH),

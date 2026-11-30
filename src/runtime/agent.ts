@@ -908,7 +908,13 @@ export async function runReviewGoal(
     if (deadlineController?.signal.aborted === true) {
       runner.phase = "deadline";
       const retained = submission === undefined ? retainedSubmission() : undefined;
-      const result = reviewDeadlineResult(goal, submission, retained, tokenUsageState.models);
+      const result = reviewDeadlineResult(
+        goal,
+        submission,
+        retained,
+        tokenUsageState.models,
+        Object.keys(config.mcpServers).length > 0,
+      );
       writeMonitorEvent("deadline-reached", {
         elapsed_session_ms: Date.now() - startedAt,
         phase_before: phaseBefore,

@@ -313,6 +313,7 @@ export interface AggregatedFinding extends ReviewFinding {
 export interface WithheldFinding {
   readonly severity: Severity;
   readonly title: string;
+  readonly body: string;
   readonly path: string;
   readonly line: number;
   readonly rationale: string;

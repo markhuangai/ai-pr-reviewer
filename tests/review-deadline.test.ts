@@ -246,39 +246,49 @@ test("a candidate rejected only for unread paths is kept as incomplete at the de
   assert.equal(reached.submission_accepted, false);
 });
 
-test("a deadline during the post-acceptance grace keeps the goal completed", async (t) => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 0 });
-  const lines = captureOutput(t);
-  const { repository, files } = await deadlineRepository(t);
-  const ready = createDeferred<undefined>();
-  const running = runReviewGoal(
-    "check",
-    0,
-    repository.context,
-    files,
-    emptyConversation,
-    deadlineConfig(10_000, 5),
-    repository.diff,
-    repository.root,
-    reviewProtocolQuery(async function* (protocol) {
-      yield* completeAndSubmit(protocol);
-      ready.resolve(undefined);
-      await protocol.closed;
-    }),
-  );
-  await ready.promise;
-  t.mock.timers.tick(10_000);
-  const result = await running;
+for (const mcp of [false, true])
+  test(`a deadline during the post-acceptance grace ${mcp ? "fails closed when MCP status is unverified" : "keeps the goal completed"}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 0 });
+    const lines = captureOutput(t);
+    const { repository, files } = await deadlineRepository(t);
+    const ready = createDeferred<undefined>();
+    const running = runReviewGoal(
+      "check",
+      0,
+      repository.context,
+      files,
+      emptyConversation,
+      deadlineConfig(
+        10_000,
+        5,
+        mcp ? { mcpServers: { knowledge: { type: "http", url: "https://mcp.example.test" } } } : {},
+      ),
+      repository.diff,
+      repository.root,
+      reviewProtocolQuery(async function* (protocol) {
+        yield* completeAndSubmit(protocol);
+        ready.resolve(undefined);
+        await protocol.closed;
+      }),
+    );
+    await ready.promise;
+    t.mock.timers.tick(10_000);
+    const result = await running;
 
-  assert.equal(result.status, "completed");
-  assert.equal(result.error, undefined);
-  assert.equal(result.submission?.summary, "Inspected");
-  assert.equal(result.diagnostics?.termination, "deadline");
-  assert.equal(result.tokenUsage?.complete, false);
-  const [reached] = goalEvents(lines, "session deadline-reached");
-  assert.equal(reached?.status, "completed");
-  assert.equal(reached.submission_accepted, true);
-});
+    assert.equal(result.status, mcp ? "failed" : "completed");
+    assert.equal(
+      result.error,
+      mcp
+        ? "Configured MCP server status check failed: not verified before the review deadline"
+        : undefined,
+    );
+    assert.equal(result.submission?.summary, "Inspected");
+    assert.equal(result.diagnostics?.termination, "deadline");
+    assert.equal(result.tokenUsage?.complete, false);
+    const [reached] = goalEvents(lines, "session deadline-reached");
+    assert.equal(reached?.status, mcp ? "failed" : "completed");
+    assert.equal(reached.submission_accepted, true);
+  });
 
 for (const configured of [true, false])
   test(`the wrap-up cue ${configured ? "arrives once after the lead time" : "never arrives without a deadline"}`, async (t) => {
