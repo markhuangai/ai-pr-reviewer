@@ -45,6 +45,11 @@ import { runReviewGoals } from "./runtime/agent.js";
 import { runResolutionVerifiers, type ResolutionQuery } from "./runtime/resolution-session.js";
 import { reviewDeadlineFrom, reviewDeadlineSummary } from "./runtime/review-deadline.js";
 import {
+  runFindingVerifiers,
+  verificationCandidates,
+  verifyReviewFindings,
+} from "./runtime/finding-verification.js";
+import {
   createPullRequestWorkspace,
   type PullRequestWorkspace,
 } from "./lib/pull-request-workspace.js";
@@ -54,6 +59,7 @@ import type {
   PullRequestReviewRequest,
   ReviewBriefing,
   ReviewRunResult,
+  ReviewVerificationOutcome,
 } from "./lib/types.js";
 
 const execFileAsync = promisify(execFile);
@@ -571,22 +577,49 @@ export async function runAction(
         ),
         () => redactGoals(rawGoals, secrets),
       );
-      const review = await diagnostics.withSpan(
+      const aggregate = (verification?: ReviewVerificationOutcome) =>
+        aggregateReview(context, config, files, goals, {
+          conversationDigest: conversation.snapshot.digest,
+          contextFiles: preparedContextFiles.identity,
+          briefingDigest: reviewBriefingDigest(context, briefing),
+          coverageGoals: rawGoals,
+          coverageDisplayPath: (path) => redact(path, secrets),
+          ...(discovery === undefined ? {} : { discovery }),
+          ...(verification === undefined ? {} : { verification }),
+        });
+      let review = await diagnostics.withSpan(
         actionDescriptor(
           "review",
           "action.review.aggregate",
           "aggregate and validate goal review results",
         ),
-        () =>
-          aggregateReview(context, config, files, goals, {
-            conversationDigest: conversation.snapshot.digest,
-            contextFiles: preparedContextFiles.identity,
-            briefingDigest: reviewBriefingDigest(context, briefing),
-            coverageGoals: rawGoals,
-            coverageDisplayPath: (path) => redact(path, secrets),
-            ...(discovery === undefined ? {} : { discovery }),
-          }),
+        () => aggregate(),
       );
+      const verifyDescriptor = actionDescriptor(
+        "review",
+        "action.review.verify",
+        "independently verify findings before publication",
+      );
+      if (config.verifyFindings === true) {
+        const candidates = verificationCandidates(review).candidates.length;
+        ({ review } = await diagnostics.withSpan(
+          verifyDescriptor,
+          () =>
+            verifyReviewFindings({
+              context,
+              config,
+              review,
+              aggregate,
+              secrets,
+              cwd: workspace,
+              queryAgent: dependencies.queryAgent,
+              abortController,
+              runVerifiers: dependencies.runFindingVerifiers,
+            }),
+          { enabled: true, candidates },
+        ));
+        throwIfAborted(signal);
+      } else diagnostics.start(verifyDescriptor, { enabled: false }).skipped({ enabled: false });
       if (config.interactWithPullRequest && review.omittedFindings.length > 0) {
         core.warning(
           `Published ${review.inlineFindings.length} verified inline finding${review.inlineFindings.length === 1 ? "" : "s"} and omitted ${review.omittedFindings.length} additional finding${review.omittedFindings.length === 1 ? "" : "s"} from the pull request review; the workflow summary retains every finding.`,
@@ -773,6 +806,7 @@ interface ActionDependencies {
   readonly runGoals: typeof runReviewGoals;
   readonly queryAgent?: ResolutionQuery;
   readonly runResolutionVerifiers?: typeof runResolutionVerifiers;
+  readonly runFindingVerifiers?: typeof runFindingVerifiers;
   readonly writeSummary: typeof writeRunSummary;
 }
 
@@ -790,6 +824,7 @@ const defaultActionDependencies: ActionDependencies = {
   readFiles: readPullRequestFilesFromCheckout,
   runGoals: runReviewGoals,
   runResolutionVerifiers,
+  runFindingVerifiers,
   writeSummary: writeRunSummary,
 };
 

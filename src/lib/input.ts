@@ -489,6 +489,7 @@ export function readReviewConfig(reader: InputReader): ReviewConfig {
   const effort = readEffort(reader.get("effort"));
   const systemPrompt = reader.get("system-prompt").trim();
   const reviewDeadline = reader.get("review-deadline-minutes").trim();
+  const verifyFindings = parseBoolean(reader.get("verify-findings"), "verify-findings", false);
   return {
     executor,
     githubToken: required(reader.get("github-pat"), "github-pat"),
@@ -527,6 +528,7 @@ export function readReviewConfig(reader: InputReader): ReviewConfig {
             MAX_REVIEW_DEADLINE_MINUTES,
           ),
         }),
+    ...(verifyFindings ? { verifyFindings } : {}),
   };
 }
 

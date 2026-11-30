@@ -55,6 +55,10 @@ inputs:
   mcp-servers:
     description: Strict YAML mapping of optional HTTP MCP servers.
     required: false
+  verify-findings:
+    description: When true, a fresh read-only session tries to disprove each of up to 25 located findings before publication and withholds only those it refutes with high confidence after reading the cited file.
+    required: false
+    default: "false"
   review-deadline-minutes:
     description: Optional integer from 5 to 360. Minutes after the action starts at which goal sessions stop and the finished goals publish as a partial review; unset leaves goals unbounded.
     required: false

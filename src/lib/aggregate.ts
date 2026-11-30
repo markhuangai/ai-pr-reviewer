@@ -1,5 +1,6 @@
 import { validAddedLineLocation as verifyLocation } from "./git-changed-files.js";
 import { incompleteGoalDetails } from "./review-status.js";
+import * as withheldSummary from "./verification-summary.js";
 import { createHash } from "node:crypto";
 import { escapeHtmlText, escapeMarkdownText } from "./redaction.js";
 import { aggregateCoverage, buildCoverageDetails } from "./review-coverage.js";
@@ -19,6 +20,7 @@ import type {
   ReviewConfig,
   ReviewFinding,
   ReviewModelUsage,
+  ReviewVerificationOutcome,
   Severity,
   TokenCounts,
 } from "./types.js";
@@ -54,6 +56,7 @@ interface AggregateReviewOptions {
   readonly coverageGoals?: readonly GoalResult[];
   readonly coverageDisplayPath?: (path: string) => string;
   readonly discovery?: DiscoveryResult;
+  readonly verification?: ReviewVerificationOutcome;
 }
 function normalizeText(value: string): string {
   return value
@@ -146,6 +149,7 @@ export function reviewMarker(
     aiBaseUrl: config.aiBaseUrl,
     prompts: config.reviewPrompts.map((goal) => goal.prompt),
     ...(config.reviewPrompts.length > 1 ? { sharedDiscovery: 1 } : {}),
+    ...(config.verifyFindings === true ? { verifyFindings: 1 } : {}),
     ...(stableContextFiles.some((files) => files.length > 0)
       ? { contextFiles: stableContextFiles }
       : {}),
@@ -489,7 +493,11 @@ export function aggregateReview(
     (goal, index) =>
       goal.submission?.findings.map((finding) => normalizeFinding(finding, index, files)) ?? [],
   );
-  const findings = [...mergeFindings(normalized)].sort(findingSort);
+  const withheld = options.verification?.withheld ?? [];
+  const withheldKeys = new Set(withheld.map(withheldSummary.withheldFindingKey));
+  const findings = [...mergeFindings(normalized)]
+    .filter((finding) => !withheldKeys.has(withheldSummary.withheldFindingKey(finding)))
+    .sort(findingSort);
   const inlineFindings = config.interactWithPullRequest
     ? findings.filter((finding) => finding.locationVerified).slice(0, MAX_INLINE_COMMENTS)
     : [];
@@ -506,13 +514,14 @@ export function aggregateReview(
     coverageGoals.some((goal) => goal.inspection === undefined) ||
     missingReviewCoverage(files, coverageGoals).length > 0;
   const allGoalsFailed = goals.length > 0 && goals.every((goal) => goal.status === "failed");
-  const hasBlockingFinding = findings.some(
+  const hasBlockingFinding = [...findings, ...withheld].some(
     (finding) => SEVERITY_ORDER[finding.severity] >= SEVERITY_ORDER.MODERATE,
   );
   const event = config.autoApprove && !partial && !hasBlockingFinding ? "APPROVE" : "COMMENT";
   const publishedFindings = config.interactWithPullRequest ? inlineFindings : findings;
   const usage = goals.map((goal) => goal.tokenUsage);
   if (options.discovery !== undefined) usage.push(options.discovery.tokenUsage);
+  usage.push(...(options.verification?.tokenUsage ?? []));
   const summary =
     publishedFindings.length === 0
       ? "No actionable issues found."
@@ -533,6 +542,7 @@ export function aggregateReview(
       config.reviewPrompts.length,
       options.coverageDisplayPath ?? ((path) => path),
     ),
+    ...(withheld.length === 0 ? {} : { withheldFindings: withheld }),
   };
 }
 
@@ -743,6 +753,7 @@ export function buildReviewBody(review: AggregatedReview, goals: readonly GoalRe
   const details = [
     buildCoverageDetails(review.coverage),
     buildLimitationDetails(goals),
+    withheldSummary.verificationBodyLine(review.withheldFindings),
     buildTokenUsageDetails(review.tokenUsage),
   ]
     .filter((section) => section.length > 0)
@@ -849,6 +860,8 @@ export function buildRunSummary(
       );
     }
   }
+  if (review.withheldFindings)
+    lines.push("", withheldSummary.withheldFindingsDetails(review.withheldFindings));
   if (review.findings.length === 0) return lines.join("\n");
 
   if (review.omittedFindings.length > 0) {

@@ -1583,3 +1583,161 @@ test("a review deadline publishes completed goals as a partial review and fails 
     /Review deadline: 30 min; goal sessions stop at \d{4}-\d\d-\d\dT[\d:.]+Z; wrap-up cue from \d{4}-\d\d-\d\dT[\d:.]+Z\./u,
   );
 });
+
+function verificationFixture() {
+  const files = [
+    {
+      path: "src/change.ts",
+      status: "modified",
+      additions: 2,
+      deletions: 0,
+      changes: 2,
+      patch: "@@ -0,0 +1,2 @@\n+change\n+second",
+      addedLines: new Set([1, 2]),
+    },
+  ];
+  const goals: GoalResult[] = [
+    {
+      inspection: { observedPaths: ["src/change.ts"], missingPaths: [] },
+      prompt: "correctness",
+      status: "completed",
+      tokenUsage: { models: [], complete: true },
+      submission: {
+        limitations: [],
+        summary: "done",
+        findings: [
+          {
+            title: "Refuted defect",
+            severity: "MODERATE",
+            body: "Evidence",
+            path: "src/change.ts",
+            line: 1,
+          },
+        ],
+      },
+    },
+  ];
+  return { files, goals };
+}
+
+test("auto-approve with a withheld Moderate finding posts a comment and summarizes the verifier", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const { files, goals } = verificationFixture();
+  const output: string[] = [];
+  t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
+    output.push(chunk.toString());
+    return true;
+  });
+  let request: PullRequestReviewRequest | undefined;
+  let summary = "";
+  const verified: string[] = [];
+  const api = {
+    ...emptyConversationApi("review-action"),
+    createReview: (_context: PullRequestContext, reviewRequest: PullRequestReviewRequest) => {
+      request = reviewRequest;
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+  const result = await runAction(
+    actionReader({ "auto-approve": "true", "verify-findings": "true" }),
+    [],
+    {
+      createApi: () => api,
+      readEventContext: () => Promise.resolve(context),
+      createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+      readFiles: () => Promise.resolve(files),
+      runGoals: () => Promise.resolve({ goals }),
+      runFindingVerifiers: (_context, findings) => {
+        verified.push(...findings.map(({ title }) => title));
+        return Promise.resolve(
+          findings.map((finding) => ({
+            finding,
+            status: "completed" as const,
+            verdict: "refuted" as const,
+            confidence: "high" as const,
+            rationale: "The caller rejects this input with test-ai-secret first.",
+            readCitedFile: true,
+            elapsedMs: 5,
+            tokenUsage: {
+              models: [
+                {
+                  model: "verifier-model",
+                  inputTokens: 11,
+                  outputTokens: 2,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                },
+              ],
+              complete: true,
+            },
+          })),
+        );
+      },
+      writeSummary: (summaryContext, review, summaryGoals) => {
+        summary = buildRunSummary(summaryContext, review, summaryGoals);
+        return Promise.resolve();
+      },
+    },
+  );
+
+  assert.deepEqual(verified, ["Refuted defect"]);
+  assert.equal(result.review?.findings.length, 0);
+  assert.equal(request?.event, "COMMENT");
+  assert.deepEqual(request.comments, []);
+  assert.match(
+    request.body,
+    /1 finding\(s\) were withheld after independent verification; see the workflow summary\./u,
+  );
+  assert.match(request.body, /verifier-model/u);
+  assert.match(summary, /Withheld after verification · 1/u);
+  assert.match(summary, /Refuted defect/u);
+  assert.match(summary, /\\\[REDACTED\\\] first/u);
+  assert.doesNotMatch(summary, /test-ai-secret/u);
+  assert.equal(result.review?.tokenUsage.totals.inputTokens, 11);
+  assert.ok(
+    output.some((line) =>
+      line.includes(
+        "Approval withheld: verification removed a Moderate or higher finding. Withheld: 1 (MODERATE).",
+      ),
+    ),
+  );
+  assert.ok(
+    output.some((line) => line.includes("action.review.verify") && line.includes('"candidates":1')),
+  );
+});
+
+test("verification off starts no verifier and publishes the same review", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const { files, goals } = verificationFixture();
+  const requests: PullRequestReviewRequest[] = [];
+  const summaries: string[] = [];
+  const api = {
+    ...emptyConversationApi("review-action"),
+    createReview: (_context: PullRequestContext, reviewRequest: PullRequestReviewRequest) => {
+      requests.push(reviewRequest);
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+  for (const reader of [actionReader(), actionReader({ "verify-findings": "false" })])
+    await runAction(reader, [], {
+      createApi: () => api,
+      readEventContext: () => Promise.resolve(context),
+      createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+      readFiles: () => Promise.resolve(files),
+      runGoals: () => Promise.resolve({ goals }),
+      runFindingVerifiers: () => Promise.reject(new Error("verification must stay off")),
+      writeSummary: (summaryContext, review, summaryGoals) => {
+        summaries.push(buildRunSummary(summaryContext, review, summaryGoals));
+        return Promise.resolve();
+      },
+    });
+
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.equal(requests[0]?.comments.length, 1);
+  assert.doesNotMatch(requests[0]?.body ?? "", /withheld/u);
+  assert.equal(summaries[0], summaries[1]);
+  assert.doesNotMatch(summaries[0] ?? "", /Withheld after verification/u);
+});
