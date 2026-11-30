@@ -498,7 +498,12 @@ Set `AI_PR_REVIEWER_SECRET` for the model credential. Claude replay also accepts
 {
   "version": 1,
   "caseId": "example-001",
-  "labels": { "expectedFindings": ["timeout-not-forwarded"] },
+  "labels": {
+    "schema": "ai-pr-reviewer.labels.v1",
+    "findings": [
+      { "id": "timeout-not-forwarded", "path": "src/client.ts", "line": 42, "verdict": "valid" }
+    ]
+  },
   "context": {
     "repository": "owner/repository",
     "owner": "owner",
@@ -526,7 +531,34 @@ Run it with an existing output directory outside the checkout:
 npm run replay:review -- --case /data/cases/example-001.json --checkout /tmp/example-001 --output /data/results/example-001.json
 ```
 
-Replay cases should preserve production inputs and reviewer-visible context. Do not add expected findings, labels, or evaluation notes to `config.reviewPrompts`, the PR body, conversation, or repository contents. Live accuracy evaluation is deferred until after merge and prerelease publication.
+Replay cases should preserve production inputs and reviewer-visible context. Do not add expected findings, labels, or evaluation notes to `config.reviewPrompts`, the PR body, conversation, or repository contents.
+
+#### Score replay results
+
+Labels use the `ai-pr-reviewer.labels.v1` schema in the case's `labels` field. Unknown keys are rejected.
+
+| Field                | Rule                                                          |
+| -------------------- | ------------------------------------------------------------- |
+| `schema`             | Exactly `ai-pr-reviewer.labels.v1`                            |
+| `findings`           | 0 to 500 entries                                              |
+| `findings[].id`      | Non-empty and unique within the case                          |
+| `findings[].path`    | Non-empty repository path                                     |
+| `findings[].line`    | Positive integer                                              |
+| `findings[].endLine` | Optional; at least `line`                                     |
+| `findings[].verdict` | `valid`, `false_positive`, or `not_actionable`                |
+| `findings[].source`  | Optional, at most 500 characters, such as a review-thread URL |
+
+Owner replies on the action's review threads map to verdicts: `False positive:` is `false_positive`; `Not actionable for this PR:` is `not_actionable`; `Fixed in <sha>:` and `Valid but non-blocking:` are `valid`.
+
+```bash
+npm run replay:score -- --results /data/results --results /data/extra/case-7.json --output /data/score.json
+```
+
+Each `--results` names a version 2 replay output or a directory whose top-level `*.json` files are read in name order. The command writes JSON to a new `--output` path, refuses to overwrite an existing one, and prints a Markdown table. A replay finding matches a label when both have the same path and their line ranges are at most two lines apart; matching is one to one, labels are taken in file order, and each takes the nearest unmatched finding (lower line first, then title). Findings without both `path` and `line` are never matched.
+
+Each case row reports `valid.found` of `valid.expected`, the false-positive and not-actionable labels that reappeared, every match with its label id and finding title for spot checks, and the unlabelled findings. The aggregate excludes runs where every goal failed (`failedRuns`) and lists result files without labels under `unscored`. It reports `recall`, `rejectedReproductionRate`, and precision only as a range: `precisionLowerBound` counts unlabelled findings as wrong and `precisionUpperBound` counts them as right. Ratios with a zero denominator are `null`. A missing path, invalid JSON, a non-version-2 output, or invalid labels exits 1 and names the file.
+
+Replay cases and results can contain private repository content. Keep cases built from private repositories outside this repository.
 
 `npm run test:codex-proxies` requires Docker and runs complete native reviews through pinned CLIProxyAPI v8.0.27 and LiteLLM v1.105.0 containers against a controlled upstream. It checks reasoning effort and tool history at that upstream, then removes its own containers and temporary configuration. Normal PR CI runs this acceptance gate alongside native process and existing Claude regressions. Native tests use Codex's bundled model metadata and exercise automatic compaction with controlled upstream token usage.
 
