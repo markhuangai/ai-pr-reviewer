@@ -14,7 +14,10 @@ import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { toClaudeTool } from "./review-tool.js";
 import type { ReviewTool } from "./review-tool.js";
 import { CodexSession } from "./codex-session.js";
-import type { ReviewContextDelivery } from "./review-context-delivery.js";
+import {
+  CLAUDE_STARTUP_PRELOAD_PACKETS,
+  type ReviewContextDelivery,
+} from "./review-context-delivery.js";
 import { createDeferred, makeUserMessage } from "./session-runner.js";
 
 export type ReviewSession = AsyncIterable<SDKMessage | SDKActiveGoalMessage> &
@@ -57,7 +60,7 @@ export function createReviewSession(query: AgentQuery, input: ReviewSessionInput
           await delivery.refresh();
           for (;;) {
             if (activationClosed()) return;
-            const packet = delivery.stageStartupPacket();
+            const packet = delivery.stageStartupPacket(CLAUDE_STARTUP_PRELOAD_PACKETS);
             if (packet === undefined) break;
             yield { ...makeUserMessage(packet.text), client_composed: true, shouldQuery: false };
           }

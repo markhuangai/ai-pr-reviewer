@@ -11,6 +11,7 @@ import {
   type ReviewEvidenceLedger,
   type ReviewValidationGap,
 } from "./review-assessment.js";
+import type { ReviewFreshness } from "./review-freshness.js";
 import type { ReviewSubmissionRecovery } from "./review-submission.js";
 
 export function writeReviewDiagnostic(
@@ -74,6 +75,10 @@ export function writeReviewDiagnostic(
     "stallRecoveries",
     "firstSubmissionMs",
     "contextHandoffs",
+    "freshnessRejections",
+    "evidenceWatermark",
+    "compactionBoundaries",
+    "staleFindingPaths",
   ]);
   const projected = Object.fromEntries(Object.entries(details).filter(([key]) => allowed.has(key)));
   logAgentEventSafely(
@@ -104,6 +109,7 @@ export function createReviewDiagnostics({
   privateContext = false,
   sourceContextDelivered,
   sessionRecovery,
+  freshness,
 }: {
   goalIndex: number;
   files: readonly ChangedFile[];
@@ -118,6 +124,7 @@ export function createReviewDiagnostics({
     stallRecoveries: number;
     providerErrorStatus?: number;
   };
+  freshness?: Pick<ReviewFreshness, "watermark" | "compactions">;
 }) {
   function inspectionDetails(): Readonly<Record<string, unknown>> {
     const inspection = reviewInspection(files, evidenceLedger.issued);
@@ -141,6 +148,13 @@ export function createReviewDiagnostics({
       maxRecoveryCycles: recovery.maxCycles,
       remainingCorrections: recovery.remainingCorrections,
       remainingInspectionCycles: recovery.remainingInspectionCycles,
+      freshnessRejections: recovery.freshnessRejections,
+      ...(freshness === undefined
+        ? {}
+        : {
+            evidenceWatermark: freshness.watermark,
+            compactionBoundaries: freshness.compactions,
+          }),
       ...sessionRecovery?.(),
     };
   }

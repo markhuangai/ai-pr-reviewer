@@ -23,9 +23,15 @@ import type {
   ReviewBriefing,
   ReviewConfig,
   ReviewGoalsResult,
+  ReviewVerificationOutcome,
   DiscoveryResult,
 } from "../src/lib/types.js";
 import { runReviewGoals } from "../src/runtime/agent.js";
+import {
+  runFindingVerifiers,
+  verifyReviewFindings,
+  withholdsFinding,
+} from "../src/runtime/finding-verification.js";
 import { isWithinRepository } from "../src/runtime/agent-review-tools.js";
 
 const execFileAsync = promisify(execFile);
@@ -171,6 +177,7 @@ const caseSchema = z
           .default(50),
         autoApprove: z.boolean().default(false),
         interactWithPullRequest: z.boolean().default(true),
+        verifyFindings: z.boolean().default(false),
         mcpServers: z
           .record(
             z
@@ -258,6 +265,14 @@ export interface ReplayOutput {
   readonly findings: unknown;
   readonly goals: readonly Omit<GoalResult, "prompt">[];
   readonly discovery?: DiscoveryResult;
+  readonly verification?: readonly {
+    readonly path?: string;
+    readonly line?: number;
+    readonly title: string;
+    readonly verdict?: string;
+    readonly confidence?: string;
+    readonly withheld: boolean;
+  }[];
 }
 
 export type ReplayRunner = typeof runReviewGoals;
@@ -381,6 +396,7 @@ function replayConfig(input: ReplayCase["config"]): {
     autoApprove: input.autoApprove,
     interactWithPullRequest: input.interactWithPullRequest,
     mcpServers: replayMcpServers(input.mcpServers),
+    ...(input.verifyFindings ? { verifyFindings: true } : {}),
   };
   return {
     config,
@@ -404,6 +420,7 @@ export async function replayCase(
   input: ReplayCase,
   checkout: string,
   runner: ReplayRunner = runReviewGoals,
+  verifiers: typeof runFindingVerifiers = runFindingVerifiers,
 ): Promise<ReplayOutput> {
   const context = pullRequestContext(input.context);
   const mergeBaseSha = await verifyCheckout(checkout, context);
@@ -455,10 +472,21 @@ export async function replayCase(
   const rawGoals = run.goals;
   const discovery = redactDiscovery(run.discovery, secrets);
   const goals = redactGoalResults(rawGoals, secrets);
-  const review = aggregateReview(context, config, files, goals, {
-    coverageGoals: rawGoals,
-    coverageDisplayPath: (path) => redact(path, secrets),
-    ...(discovery === undefined ? {} : { discovery }),
+  const aggregate = (verification?: ReviewVerificationOutcome) =>
+    aggregateReview(context, config, files, goals, {
+      coverageGoals: rawGoals,
+      coverageDisplayPath: (path) => redact(path, secrets),
+      ...(discovery === undefined ? {} : { discovery }),
+      ...(verification === undefined ? {} : { verification }),
+    });
+  const { review, verification } = await verifyReviewFindings({
+    context,
+    config,
+    review: aggregate(),
+    aggregate,
+    secrets,
+    cwd: root,
+    runVerifiers: verifiers,
   });
   return {
     version: 2,
@@ -473,6 +501,21 @@ export async function replayCase(
     partial: review.partial,
     allGoalsFailed: review.allGoalsFailed,
     findings: redactJson(review.findings, secrets),
+    ...(config.verifyFindings === true
+      ? {
+          verification: redactJson(
+            verification.map((result) => ({
+              ...(result.finding.path === undefined ? {} : { path: result.finding.path }),
+              ...(result.finding.line === undefined ? {} : { line: result.finding.line }),
+              title: result.finding.title,
+              ...(result.verdict === undefined ? {} : { verdict: result.verdict }),
+              ...(result.confidence === undefined ? {} : { confidence: result.confidence }),
+              withheld: withholdsFinding(result),
+            })),
+            secrets,
+          ) as NonNullable<ReplayOutput["verification"]>,
+        }
+      : {}),
     goals: redactJson(
       goals.map((goal) =>
         Object.fromEntries(Object.entries(goal).filter(([key]) => key !== "prompt")),

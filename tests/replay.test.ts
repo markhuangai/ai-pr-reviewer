@@ -867,3 +867,93 @@ test("replay keeps original endpoint spellings redacted while normalizing effect
     assert.doesNotMatch(serializeReplayOutput(output), /private-model|private-route/u);
   }
 });
+
+test("replay honours verifyFindings and records the optional verification field", async (t) => {
+  const { root: checkout, baseSha, headSha } = await makeReplayRepository(t);
+  const previousSecret = process.env.AI_PR_REVIEWER_SECRET;
+  process.env.AI_PR_REVIEWER_SECRET = "replay-verify-secret";
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.AI_PR_REVIEWER_SECRET;
+    else process.env.AI_PR_REVIEWER_SECRET = previousSecret;
+  });
+  const runner: ReplayRunner = (_context, files, _conversation, config) =>
+    Promise.resolve({
+      goals: config.reviewPrompts.map(({ prompt }) => ({
+        prompt,
+        status: "completed" as const,
+        inspection: { observedPaths: files.map(({ path }) => path), missingPaths: [] },
+        submission: {
+          summary: "One finding.",
+          limitations: [],
+          findings: [
+            {
+              title: "Withheld by replay",
+              severity: "HIGH" as const,
+              body: "Body.",
+              path: "review.txt",
+              line: 2,
+            },
+          ],
+        },
+      })),
+    });
+  let verifierCalls = 0;
+  const verifiers: Parameters<typeof replayCase>[3] = (_context, findings, config) => {
+    verifierCalls += 1;
+    assert.equal(config.verifyFindings, true);
+    return Promise.resolve(
+      findings.map((finding) => ({
+        finding,
+        status: "completed" as const,
+        verdict: "refuted" as const,
+        confidence: "high" as const,
+        rationale: "Guarded.",
+        readCitedFile: true,
+        elapsedMs: 1,
+      })),
+    );
+  };
+  const replayInput = (verifyFindings?: boolean) =>
+    parseReplayCase({
+      version: 1,
+      caseId: "verify-case",
+      context: {
+        repository: "owner/repository",
+        owner: "owner",
+        name: "repository",
+        number: 7,
+        baseSha,
+        headSha,
+        baseRef: "main",
+        title: "Verify",
+        htmlUrl: "https://github.com/owner/repository/pull/7",
+      },
+      config: {
+        aiBaseUrl: "https://api.example.test",
+        model: "consumer-model-id",
+        reviewPrompts: [{ prompt: "Review." }],
+        ...(verifyFindings === undefined ? {} : { verifyFindings }),
+      },
+    });
+  assert.equal(replayInput().config.verifyFindings, false);
+
+  const off = await replayCase(replayInput(), checkout, runner, verifiers);
+  assert.equal(verifierCalls, 0);
+  assert.equal(Object.hasOwn(off, "verification"), false);
+  assert.equal((off.findings as unknown[]).length, 1);
+
+  const on = await replayCase(replayInput(true), checkout, runner, verifiers);
+  assert.equal(verifierCalls, 1);
+  assert.equal(on.version, 2);
+  assert.deepEqual(on.verification, [
+    {
+      path: "review.txt",
+      line: 2,
+      title: "Withheld by replay",
+      verdict: "refuted",
+      confidence: "high",
+      withheld: true,
+    },
+  ]);
+  assert.deepEqual(on.findings, []);
+});

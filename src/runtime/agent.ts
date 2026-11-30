@@ -68,6 +68,14 @@ import {
 import { createReviewGoalTools } from "./review-goal-tools.js";
 import { RepositorySnapshot, repositoryGuidanceForRun } from "./repository-snapshot.js";
 import { createReviewDiagnostics } from "./review-diagnostics.js";
+import { ReviewFreshness } from "./review-freshness.js";
+import {
+  REVIEW_DEADLINE_CUE,
+  configuredReviewDeadline,
+  reviewDeadlineCueDue,
+  reviewDeadlineResult,
+  reviewDeadlineStop,
+} from "./review-deadline.js";
 import { tool } from "./review-tool.js";
 import { ReviewContextDelivery } from "./review-context-delivery.js";
 import { ADVANCE_REVIEW_CONTEXT_CALL } from "./review-context-packets.js";
@@ -106,6 +114,9 @@ export async function runReviewGoal(
 ): Promise<GoalResult> {
   const signal = abortController?.signal;
   throwIfAborted(signal);
+  const deadline = configuredReviewDeadline(config);
+  const deadlineController = deadline === undefined ? undefined : new AbortController();
+  let deadlineCueSent = false;
   assertDiscoverySnapshot(sharedSeed, context, conversation, briefing);
   const sharedContext = sharedSeed?.sharedContext;
   let submission: GoalSubmission | undefined;
@@ -160,6 +171,7 @@ export async function runReviewGoal(
   const lifecycle = createAgentLifecycleState();
   const reviewSnapshot = { mergeBaseSha: diff.mergeBaseSha, headSha: context.headSha };
   const evidenceLedger = new ReviewEvidenceLedger(cwd, files, reviewSnapshot, diff.files);
+  const freshness = new ReviewFreshness();
   if (sharedSeed !== undefined && sharedContext === undefined)
     evidenceLedger.inherit(sharedSeed.evidence);
   let firstSubmissionMs: number | undefined;
@@ -176,6 +188,7 @@ export async function runReviewGoal(
     startedAt,
     logSecrets,
     privateContext: sharedContext !== undefined,
+    freshness,
     sessionRecovery: () => ({
       ...runner.providerDiagnostics,
       stallRecoveries: runner.recoveryCount,
@@ -227,6 +240,21 @@ export async function runReviewGoal(
     });
     return "All required briefing pages and changed paths are already inspected. Finish any required evidence and discussion checks, then call submit_review now with the supported findings.";
   };
+  const deadlineCue = (briefingComplete: boolean, coverageComplete: boolean) => {
+    if (!reviewPromptActive || submission !== undefined) return undefined;
+    if (!reviewDeadlineCueDue(deadline, deadlineCueSent)) return undefined;
+    deadlineCueSent = true;
+    writeMonitorEvent("deadline-wrap-up", {
+      deadline_at: new Date(deadline.at).toISOString(),
+      remaining_ms: Math.max(0, deadline.at - Date.now()),
+      lead_ms: deadline.leadMs,
+      coverage_complete: coverageComplete,
+      briefing_complete: briefingComplete,
+      missing_paths: evidenceLedger.inspection.missingPaths,
+      submission_attempts: recovery.submissionAttempts,
+    });
+    return REVIEW_DEADLINE_CUE;
+  };
   const evidenceHook: HookCallback = async (input) => {
     if (input.hook_event_name === "PostToolUse" && input.tool_name === "Read") {
       evidenceLedger.observeNativeRead(input);
@@ -254,9 +282,14 @@ export async function runReviewGoal(
       coverageComplete,
       config.executor !== "codex" || codexRoundBoundary,
     );
+    const deadlineAdvice = deadlineCue(briefingComplete, coverageComplete);
+    const freshnessAdvice =
+      reviewPromptActive && submission === undefined ? freshness.takeGuidance() : undefined;
     if (
       references.length === 0 &&
       wrapUp === undefined &&
+      deadlineAdvice === undefined &&
+      freshnessAdvice === undefined &&
       (coverageComplete || delivery === undefined || codexRoundBoundary)
     )
       return Promise.resolve({ continue: true });
@@ -274,6 +307,8 @@ export async function runReviewGoal(
                 ? { nextCall: { tool: "read_pr_diff", arguments: { remaining: true } } }
                 : {}),
           ...(wrapUp === undefined ? {} : { wrapUp }),
+          ...(deadlineAdvice === undefined ? {} : { deadline: deadlineAdvice }),
+          ...(freshnessAdvice === undefined ? {} : { freshness: freshnessAdvice }),
         })}`,
       },
     });
@@ -333,10 +368,6 @@ export async function runReviewGoal(
           (event, details) => {
             writeAgentMonitorEvent(goalIndex, event, details, logSecrets);
           },
-          () => {
-            resetPostCoverage();
-            runner.rebaseProgress();
-          },
         );
   const advanceContextTool = delivery?.advanceTool(
     () => reviewPromptActive && submission === undefined,
@@ -355,6 +386,8 @@ export async function runReviewGoal(
     signal,
     isReviewActive,
     recovery,
+    freshnessCheck: () =>
+      freshness.check(files, evidenceLedger.issued, recovery.freshnessRejections),
     ...(delivery === undefined
       ? {}
       : {
@@ -362,7 +395,12 @@ export async function runReviewGoal(
           hasPendingContextPackets: () => delivery.hasUnstagedPackets,
         }),
     onSnapshot: (details) => {
-      logDiagnostic("recovery-decision", details);
+      logDiagnostic("recovery-decision", {
+        ...details,
+        freshnessRejections: recovery.freshnessRejections,
+        evidenceWatermark: freshness.watermark,
+        compactionBoundaries: freshness.compactions,
+      });
     },
   });
   const { submissionGaps, unreadFindingPaths, inspectionProgress } = goalTools;
@@ -402,7 +440,13 @@ export async function runReviewGoal(
           ),
         );
       }
-      const candidate = toSubmission(submissionSchema.parse(input));
+      const parsed = submissionSchema.parse(input);
+      const { submission: candidate, limitation: stale } = freshness.finalize(
+        toSubmission(parsed),
+        parsed.findings,
+        files,
+        evidenceLedger.issued,
+      );
       if (delivery === undefined)
         logAgentEventSafely(goalIndex, logSecrets, (write) => {
           writeCompleteAgentLog(
@@ -421,6 +465,7 @@ export async function runReviewGoal(
         decision: "accepted",
         ...inspectionDetails(),
         ...recoveryDetails(),
+        ...(stale === undefined ? {} : { staleFindingPaths: stale.paths }),
         limitations: candidate.limitations,
       });
       return Promise.resolve({ content: [{ type: "text", text: "Review submission accepted." }] });
@@ -455,6 +500,7 @@ export async function runReviewGoal(
     signal,
     streamEnded: `The ${config.executor ?? "claude"} message stream ended before a terminal result.`,
     write: writeMonitorEvent,
+    ...reviewDeadlineStop(deadline, deadlineController),
     watchdog: {
       kind: "review",
       activity: (message) => sdkSessionActivity(message, toolUses),
@@ -498,7 +544,7 @@ export async function runReviewGoal(
       files,
       evidenceLedger.issued,
       config.interactWithPullRequest,
-      submissionGaps(recovery.latestInput),
+      submissionGaps(recovery.latestInput).filter((gap) => gap.category !== "freshness"),
       (finding) => briefingReader.complete && unreadFindingPaths([finding]).length === 0,
       `Required inspection stopped: ${recovery.exhaustionReason ?? runner.phase}.`,
     );
@@ -534,7 +580,7 @@ export async function runReviewGoal(
             mcpServers,
             outputServerName,
             contextFiles.length > 0,
-            abortController,
+            deadlineController ?? abortController,
             effectiveSystemPrompt,
             evidenceHook,
             submissionHook,
@@ -565,6 +611,8 @@ export async function runReviewGoal(
                 },
           );
         });
+        if (lifecycle.compactionBoundaries > freshness.compactions)
+          freshness.markCompaction(evidenceLedger.issued);
         if (isReviewActive()) recovery.observeMessage(message, observeRejection);
         if (message.type !== "result") return;
         if (
@@ -842,6 +890,7 @@ export async function runReviewGoal(
       );
     }
   } catch (error) {
+    const phaseBefore = runner.phase;
     if (
       !runner.phase.startsWith("provider-") &&
       runner.phase !== "interrupt-timeout" &&
@@ -856,6 +905,25 @@ export async function runReviewGoal(
         failure += `; session cleanup failed: ${errorMessage(cleanupError)}`;
     }
     throwIfAborted(signal);
+    if (deadlineController?.signal.aborted === true) {
+      runner.phase = "deadline";
+      const retained = submission === undefined ? retainedSubmission() : undefined;
+      const result = reviewDeadlineResult(
+        goal,
+        submission,
+        retained,
+        tokenUsageState.models,
+        Object.keys(config.mcpServers).length > 0,
+      );
+      writeMonitorEvent("deadline-reached", {
+        elapsed_session_ms: Date.now() - startedAt,
+        phase_before: phaseBefore,
+        submission_accepted: submission !== undefined,
+        retained_findings: retained?.findings.length ?? 0,
+        status: result.status,
+      });
+      return withDiagnostics(result);
+    }
     if (delivery !== undefined) failure = `Review stopped (${runner.phase}).`;
     logAgentEventSafely(goalIndex, logSecrets, (write) => {
       write(agentLogLine(goalIndex, "session", "failure", "error", failure, logSecrets));

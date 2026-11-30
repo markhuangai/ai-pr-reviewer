@@ -14,6 +14,7 @@ import type {
 } from "../lib/types.js";
 import { isRecord, withTokenUsage, type AcceptedSubmissionMcpStatus } from "./agent-logging.js";
 import { jsonToolResult } from "./agent-review-tools.js";
+import type { FreshnessCheck } from "./review-freshness.js";
 import {
   type ReviewEvidenceLedger,
   findingEvidenceShape,
@@ -27,6 +28,10 @@ const MAX_FINDING_PROSE_LENGTH = 500;
 export const SEVERITY_VALUES = ["CRITICAL", "HIGH", "MODERATE", "LOW"] as const;
 
 export const MAX_REPAIR_ATTEMPTS = 5;
+
+export function freshnessOnly(categories: readonly string[]): boolean {
+  return categories.length > 0 && categories.every((category) => category === "freshness");
+}
 
 export function investigationOnly(categories: readonly string[]): boolean {
   return (
@@ -47,6 +52,7 @@ export class ReviewSubmissionRecovery {
   private previousProgress = 0;
   private deliveryEpoch = 0;
   validationFailures = 0;
+  freshnessRejections = 0;
   inspectionContinuations = 0;
   consecutiveNoProgress = 0;
   recoveryCycles = 0;
@@ -102,6 +108,7 @@ export class ReviewSubmissionRecovery {
     remainingInspectionCycles: number;
   } {
     const inspectionOnly = investigationOnly(categories);
+    const spendsNoCorrection = inspectionOnly || freshnessOnly(categories);
     const noProgress = inspectionOnly
       ? this.progress > this.previousProgress
         ? 0
@@ -110,7 +117,10 @@ export class ReviewSubmissionRecovery {
     return {
       remainingCorrections: Math.min(
         MAX_REPAIR_ATTEMPTS,
-        Math.max(0, MAX_REPAIR_ATTEMPTS + 1 - this.validationFailures - (inspectionOnly ? 0 : 1)),
+        Math.max(
+          0,
+          MAX_REPAIR_ATTEMPTS + 1 - this.validationFailures - (spendsNoCorrection ? 0 : 1),
+        ),
       ),
       remainingInspectionCycles: Math.max(
         0,
@@ -155,6 +165,7 @@ export class ReviewSubmissionRecovery {
     for (const category of new Set(categories))
       this.rejectionCounts[category] = (this.rejectionCounts[category] ?? 0) + 1;
     if (investigationOnly(categories)) this.inspectionCycle();
+    else if (freshnessOnly(categories)) this.freshnessRejections += 1;
     else {
       this.recoveryKind = "validation";
       this.validationFailures += 1;
@@ -220,6 +231,7 @@ export class ReviewSubmissionRecovery {
       rejectionCounts: { ...this.rejectionCounts },
       termination,
       validationFailures: this.validationFailures,
+      freshnessRejections: this.freshnessRejections,
       inspectionContinuations: this.inspectionContinuations,
       consecutiveNoProgress: this.consecutiveNoProgress,
       recoveryCycles: this.recoveryCycles,
@@ -457,6 +469,7 @@ export function reviewSubmissionGaps(
   briefingComplete: boolean,
   unreadFindingPaths: (findings: readonly unknown[]) => readonly string[],
   discussionNextCall?: (path: string) => NonNullable<ReviewValidationGap["nextCall"]>,
+  freshness?: FreshnessCheck,
 ): readonly ReviewValidationGap[] {
   const parsed = (interactive ? interactiveSubmissionSchema : submissionSchema).safeParse(input);
   if (!parsed.success)
@@ -469,17 +482,17 @@ export function reviewSubmissionGaps(
     ];
   const candidate = toSubmission(parsed.data);
   const gaps: ReviewValidationGap[] = parsed.data.findings.flatMap(
-    ({ evidenceRefs, countercheck, counterevidenceRefs }, index) =>
-      reviewFindingGaps(
-        {
-          ...(candidate.findings[index] as ReviewFinding),
-          evidenceRefs,
-          countercheck,
-          counterevidenceRefs,
-        },
-        files,
-        evidenceLedger.issued,
-      ),
+    ({ evidenceRefs, countercheck, counterevidenceRefs }, index) => {
+      const finding = {
+        ...(candidate.findings[index] as ReviewFinding),
+        evidenceRefs,
+        countercheck,
+        counterevidenceRefs,
+      };
+      const evidenceGaps = reviewFindingGaps(finding, files, evidenceLedger.issued);
+      const stale = evidenceGaps.length === 0 ? freshness?.(finding) : undefined;
+      return stale === undefined ? evidenceGaps : [stale];
+    },
   );
   const validPaths = new Set(
     files.flatMap((file) => [

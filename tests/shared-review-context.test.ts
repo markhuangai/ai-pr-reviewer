@@ -153,6 +153,8 @@ for (const executor of ["claude", "codex"] as const) {
         await writeFile(join(root, "rename.txt"), "renamed stable fixture\n".repeat(15));
       });
       const fixtureMarker = "SHARED_OVERFLOW_MARKER_ç";
+      const preloaded = executor === "claude" ? ["1", "2", "3"] : ["1", "2", "3", "4", "5"];
+      const startupLines = executor === "claude" ? 460 : 1_000;
       const lateMarker = "SHARED_LATE_FILE_MARKER";
       const output: string[] = [];
       const emit = process.stdout.write.bind(process.stdout);
@@ -179,7 +181,7 @@ for (const executor of ["claude", "codex"] as const) {
         if (startup || overflow)
           await writeFile(
             join(repository.root, "middle.txt"),
-            `${fixtureMarker}${"0123456789".repeat(18)}\n`.repeat(startup ? 460 : 770),
+            `${fixtureMarker}${"0123456789".repeat(18)}\n`.repeat(startup ? startupLines : 1_500),
           );
         if (overflow) {
           await rename(join(repository.root, "rename.txt"), join(repository.root, "renamed.txt"));
@@ -276,11 +278,12 @@ for (const executor of ["claude", "codex"] as const) {
             } else {
               const packet = packets.at(-1);
               assert.ok(packet, "Every goal must see raw evidence at activation.");
-              if (startup) {
+              if (startup || (overflow && seenPackets[index]?.size === 0))
                 assert.deepEqual(
                   packets.map(({ id }) => String(id).split(":").at(-1)),
-                  ["1", "2", "3"],
+                  preloaded,
                 );
+              if (startup) {
                 assert.equal(packet.more, false);
                 const diff = index === 0;
                 if (!seenPackets[index]?.has(packet.id)) {
@@ -878,7 +881,7 @@ test(
 );
 
 test(
-  "real Codex compacts a packet sweep without accepting summary-only coverage",
+  "real Codex keeps confirmed packet credit across compaction without replaying packets",
   { timeout: 120_000 },
   async (t) => {
     await isolatedTemporaryRoot(t);
@@ -904,7 +907,8 @@ test(
     let probed = false;
     let lostRaw = false;
     let prematureSubmission = false;
-    let restoredRaw = false;
+    const output: string[] = [];
+    t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => output.push(`${chunk}`));
     const visible = new Map<unknown, string>();
     const submission = {
       tool: "submit_review",
@@ -947,13 +951,6 @@ test(
         probed = true;
         return { tool: "read_review_state", args: {}, inputTokens: 300_000 };
       }
-      if (compactGoal && prematureSubmission) {
-        const sweepComplete = history.includes(
-          "Shared context sweep ended. Outstanding checks: verify relevant callers",
-        );
-        if (missing || !sweepComplete) return { tool: "advance_review_context", args: {} };
-        restoredRaw = true;
-      }
       return submission;
     });
     const run = await runReviewGoals(
@@ -979,16 +976,15 @@ test(
     );
     assert.equal(compacted, true);
     assert.equal(lostRaw, true, "Native compaction must omit at least one raw packet.");
-    assert.equal(
-      restoredRaw,
-      true,
-      "Every missing packet must return in native user-role input before submission.",
+    const queued = output.flatMap(
+      (line) =>
+        /\[goal 1\] session context-packet-queued .*"packet":"([^"]+)"/u.exec(line)?.[1] ?? [],
     );
-    assert.equal(
-      run.goals[0]?.diagnostics?.inspectionContinuations,
-      1,
-      "A summary-only submission must be rejected before recovering source.",
-    );
+    assert.ok(queued.length > 0);
+    assert.equal(new Set(queued).size, queued.length, "No packet may be queued twice.");
+    assert.ok(output.some((line) => line.includes("[goal 1] session context-packet-compacted")));
+    assert.equal(run.goals[0]?.diagnostics?.inspectionContinuations, 0);
+    assert.equal(run.goals[0]?.diagnostics?.submissionAttempts, 1);
     assert.deepEqual(
       run.goals.map(({ status }) => status),
       ["completed", "completed"],

@@ -36,6 +36,8 @@ const MAX_MCP_SERVER_NAME_LENGTH = 64;
 const MIN_MCP_TIMEOUT = 1_000;
 const MAX_MCP_TIMEOUT = 300_000;
 const MAX_URL_LENGTH = 2_000;
+const MIN_REVIEW_DEADLINE_MINUTES = 5;
+const MAX_REVIEW_DEADLINE_MINUTES = 360;
 
 export const REVIEW_INPUT_LIMITS = Object.freeze({
   maxPrompts: MAX_PROMPTS,
@@ -58,6 +60,8 @@ export const REVIEW_INPUT_LIMITS = Object.freeze({
   minMaxTurns: MIN_MAX_TURNS,
   maxMaxTurns: MAX_MAX_TURNS,
   maxUrlLength: MAX_URL_LENGTH,
+  minReviewDeadlineMinutes: MIN_REVIEW_DEADLINE_MINUTES,
+  maxReviewDeadlineMinutes: MAX_REVIEW_DEADLINE_MINUTES,
 });
 
 function required(value: string, name: string): string {
@@ -484,6 +488,8 @@ export function readReviewConfig(reader: InputReader): ReviewConfig {
   const modelPricing = parseModelPricing(reader.get("model-pricing"));
   const effort = readEffort(reader.get("effort"));
   const systemPrompt = reader.get("system-prompt").trim();
+  const reviewDeadline = reader.get("review-deadline-minutes").trim();
+  const verifyFindings = parseBoolean(reader.get("verify-findings"), "verify-findings", false);
   return {
     executor,
     githubToken: required(reader.get("github-pat"), "github-pat"),
@@ -512,6 +518,17 @@ export function readReviewConfig(reader: InputReader): ReviewConfig {
       ? {}
       : { pullRequestUrl: readUrl(pullRequestUrl, "pull-request-url") }),
     mcpServers: parseMcpServers(reader.get("mcp-servers")),
+    ...(reviewDeadline.length === 0
+      ? {}
+      : {
+          reviewDeadlineMinutes: parseInteger(
+            reviewDeadline,
+            "review-deadline-minutes",
+            MIN_REVIEW_DEADLINE_MINUTES,
+            MAX_REVIEW_DEADLINE_MINUTES,
+          ),
+        }),
+    ...(verifyFindings ? { verifyFindings } : {}),
   };
 }
 

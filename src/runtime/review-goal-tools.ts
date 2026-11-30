@@ -21,6 +21,7 @@ import {
   type ReviewSubmissionRecovery,
 } from "./review-submission.js";
 import type { RepositorySnapshot } from "./repository-snapshot.js";
+import type { FreshnessCheck } from "./review-freshness.js";
 import { createRepositoryDiscoveryTools } from "./repository-discovery-tools.js";
 
 export function createReviewGoalTools({
@@ -39,6 +40,7 @@ export function createReviewGoalTools({
   onSnapshot,
   beforeRead,
   hasPendingContextPackets,
+  freshnessCheck,
 }: {
   context: PullRequestContext;
   files: readonly ChangedFile[];
@@ -55,6 +57,7 @@ export function createReviewGoalTools({
   onSnapshot: (details: Readonly<Record<string, unknown>>) => void;
   beforeRead?: () => Promise<void>;
   hasPendingContextPackets?: () => boolean;
+  freshnessCheck?: () => FreshnessCheck | undefined;
 }) {
   const discussionQueryCursors = new Map<string, string>();
   const queryReaderDiscussionKeys = new Map<string, string>();
@@ -169,6 +172,7 @@ export function createReviewGoalTools({
         queryReaders.continuation(
           discussionQueryCursors.get(`path:${discussionPathScope(path)}`) ?? "",
         ) ?? { tool: "read_pr_threads", arguments: { path } },
+      freshnessCheck?.(),
     );
   }
   return {

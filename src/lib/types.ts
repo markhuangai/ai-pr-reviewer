@@ -78,6 +78,9 @@ export interface ReviewConfig {
   readonly interactWithPullRequest: boolean;
   readonly pullRequestUrl?: string;
   readonly mcpServers: Readonly<Record<string, HttpMcpServer>>;
+  readonly reviewDeadlineMinutes?: number;
+  readonly reviewDeadlineAt?: number;
+  readonly verifyFindings?: boolean;
 }
 
 export interface PullRequestLocator {
@@ -252,6 +255,7 @@ export interface GoalResult {
     readonly rejectionCounts: Readonly<Record<string, number>>;
     readonly termination: string;
     readonly validationFailures?: number;
+    readonly freshnessRejections?: number;
     readonly inspectionContinuations?: number;
     readonly consecutiveNoProgress?: number;
     readonly recoveryCycles?: number;
@@ -306,6 +310,20 @@ export interface AggregatedFinding extends ReviewFinding {
   readonly locationVerified: boolean;
 }
 
+export interface WithheldFinding {
+  readonly severity: Severity;
+  readonly title: string;
+  readonly body: string;
+  readonly path: string;
+  readonly line: number;
+  readonly rationale: string;
+}
+
+export interface ReviewVerificationOutcome {
+  readonly withheld: readonly WithheldFinding[];
+  readonly tokenUsage: readonly GoalTokenUsage[];
+}
+
 export interface AggregatedReview {
   readonly marker: string;
   readonly summary: string;
@@ -317,6 +335,7 @@ export interface AggregatedReview {
   readonly allGoalsFailed: boolean;
   readonly tokenUsage: AggregatedTokenUsage;
   readonly coverage: ReviewCoverage;
+  readonly withheldFindings?: readonly WithheldFinding[];
 }
 
 export interface PullRequestReviewComment {
