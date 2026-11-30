@@ -103,7 +103,10 @@ test("advises full-coverage reviews once per epoch and rearms after compaction",
         subtype: "compact_boundary",
         compact_metadata: { trigger: "auto", pre_tokens: 0 },
       } as SDKMessage;
-      assert.equal(await round(), undefined);
+      assert.match(
+        (await round()) ?? "",
+        /"freshness":"Context was compacted\. Inspection credit/u,
+      );
       t.mock.timers.tick(POST_COVERAGE_WRAP_UP_MS - 1);
       assert.equal(await round(), undefined);
       t.mock.timers.tick(1);

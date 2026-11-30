@@ -18,12 +18,11 @@ export const STARTUP_PRELOAD_WIRE_BYTES = STARTUP_PRELOAD_PACKETS * REVIEW_CONTE
 export class ReviewContextDelivery {
   readonly history: ReviewContextHistory;
   private readonly confirmed = new Set<string>();
-  private readonly everConfirmed = new Set<string>();
+  private readonly reportedMissing = new Set<string>();
   private readonly inFlight = new Map<string, ReviewContextPacket>();
   private startupPackets = 0;
   private startupWireBytes = 0;
   private readonly attempted = new Set<string>();
-  private readonly replayed = new Set<string>();
   private readonly deferred = new Set<string>();
   private refreshOperation: Promise<void> = Promise.resolve();
   private cueSent = false;
@@ -37,7 +36,6 @@ export class ReviewContextDelivery {
     private readonly briefing: ReviewBriefingReader,
     private readonly ledger: ReviewEvidenceLedger,
     private readonly log: (event: string, detail: Record<string, unknown>) => void,
-    private readonly onEvidenceReset?: () => void,
   ) {
     this.history = new ReviewContextHistory(home, prepared.packets);
   }
@@ -99,8 +97,6 @@ export class ReviewContextDelivery {
   private queue(packet: ReviewContextPacket): ReviewContextPacket {
     this.inFlight.set(packet.id, packet);
     this.packetBoundaryPending = true;
-    const replay = this.attempted.has(packet.id) || this.everConfirmed.has(packet.id);
-    if (replay) this.replayed.add(packet.id);
     this.log("context-packet-queued", {
       snapshot: this.prepared.snapshot,
       run: process.env.GITHUB_RUN_ID,
@@ -108,7 +104,6 @@ export class ReviewContextDelivery {
       packet: packet.id,
       bytes: packet.sourceBytes,
       wireBytes: packet.wireBytes,
-      replay,
     });
     this.attempted.add(packet.id);
     return packet;
@@ -119,23 +114,24 @@ export class ReviewContextDelivery {
       const verified = await this.history.confirmed(
         this.inFlight.size > 0 ? claudeToolSession : undefined,
       );
-      const lost = new Set([...this.confirmed].filter((id) => !verified?.has(id)));
-      if (lost.size > 0) {
+      // Confirmed credit survives compaction and unverifiable transcripts; findings re-read instead.
+      const missing = [...this.confirmed].filter(
+        (id) => !verified?.has(id) && !this.reportedMissing.has(id),
+      );
+      if (missing.length > 0) {
+        for (const id of missing) this.reportedMissing.add(id);
         this.log(
           verified === undefined
             ? "context-packet-verification-unavailable"
             : "context-packet-compacted",
-          { snapshot: this.prepared.snapshot },
+          {
+            snapshot: this.prepared.snapshot,
+            retained_packets: this.confirmed.size,
+            retained_bytes: this.prepared.packets
+              .filter(({ id }) => this.confirmed.has(id))
+              .reduce((total, packet) => total + packet.sourceBytes, 0),
+          },
         );
-        this.ledger.resetDelivery();
-        this.briefing.resetDelivery();
-        this.confirmed.clear();
-        this.cueSent = false;
-        this.packetBoundaryPending = true;
-        for (const packet of this.prepared.packets) {
-          if (!this.replayed.has(packet.id) || !lost.has(packet.id)) continue;
-          this.defer(packet, "replay-limit");
-        }
       }
       for (const packet of this.prepared.packets) {
         if (!verified?.has(packet.id) || this.confirmed.has(packet.id)) continue;
@@ -147,10 +143,7 @@ export class ReviewContextDelivery {
         this.deferred.delete(packet.id);
         this.inFlight.delete(packet.id);
         const confirmedBytes = this.ledger.uniqueSourceBytes - before;
-        const repeatedBytes = this.everConfirmed.has(packet.id)
-          ? packet.sourceBytes
-          : packet.sourceBytes - confirmedBytes;
-        this.everConfirmed.add(packet.id);
+        const repeatedBytes = packet.sourceBytes - confirmedBytes;
         this.log("context-packet-confirmed", {
           snapshot: this.prepared.snapshot,
           run: process.env.GITHUB_RUN_ID,
@@ -162,7 +155,6 @@ export class ReviewContextDelivery {
           missingPaths: this.ledger.inspection.missingPaths,
         });
       }
-      if (lost.size > 0) this.onEvidenceReset?.();
     });
     this.refreshOperation = result.catch(() => undefined);
     return result;

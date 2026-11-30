@@ -68,6 +68,7 @@ import {
 import { createReviewGoalTools } from "./review-goal-tools.js";
 import { RepositorySnapshot, repositoryGuidanceForRun } from "./repository-snapshot.js";
 import { createReviewDiagnostics } from "./review-diagnostics.js";
+import { ReviewFreshness } from "./review-freshness.js";
 import {
   REVIEW_DEADLINE_CUE,
   configuredReviewDeadline,
@@ -170,6 +171,7 @@ export async function runReviewGoal(
   const lifecycle = createAgentLifecycleState();
   const reviewSnapshot = { mergeBaseSha: diff.mergeBaseSha, headSha: context.headSha };
   const evidenceLedger = new ReviewEvidenceLedger(cwd, files, reviewSnapshot, diff.files);
+  const freshness = new ReviewFreshness();
   if (sharedSeed !== undefined && sharedContext === undefined)
     evidenceLedger.inherit(sharedSeed.evidence);
   let firstSubmissionMs: number | undefined;
@@ -186,6 +188,7 @@ export async function runReviewGoal(
     startedAt,
     logSecrets,
     privateContext: sharedContext !== undefined,
+    freshness,
     sessionRecovery: () => ({
       ...runner.providerDiagnostics,
       stallRecoveries: runner.recoveryCount,
@@ -280,10 +283,13 @@ export async function runReviewGoal(
       config.executor !== "codex" || codexRoundBoundary,
     );
     const deadlineAdvice = deadlineCue(briefingComplete, coverageComplete);
+    const freshnessAdvice =
+      reviewPromptActive && submission === undefined ? freshness.takeGuidance() : undefined;
     if (
       references.length === 0 &&
       wrapUp === undefined &&
       deadlineAdvice === undefined &&
+      freshnessAdvice === undefined &&
       (coverageComplete || delivery === undefined || codexRoundBoundary)
     )
       return Promise.resolve({ continue: true });
@@ -302,6 +308,7 @@ export async function runReviewGoal(
                 : {}),
           ...(wrapUp === undefined ? {} : { wrapUp }),
           ...(deadlineAdvice === undefined ? {} : { deadline: deadlineAdvice }),
+          ...(freshnessAdvice === undefined ? {} : { freshness: freshnessAdvice }),
         })}`,
       },
     });
@@ -361,10 +368,6 @@ export async function runReviewGoal(
           (event, details) => {
             writeAgentMonitorEvent(goalIndex, event, details, logSecrets);
           },
-          () => {
-            resetPostCoverage();
-            runner.rebaseProgress();
-          },
         );
   const advanceContextTool = delivery?.advanceTool(
     () => reviewPromptActive && submission === undefined,
@@ -383,6 +386,8 @@ export async function runReviewGoal(
     signal,
     isReviewActive,
     recovery,
+    freshnessCheck: () =>
+      freshness.check(files, evidenceLedger.issued, recovery.freshnessRejections),
     ...(delivery === undefined
       ? {}
       : {
@@ -390,7 +395,12 @@ export async function runReviewGoal(
           hasPendingContextPackets: () => delivery.hasUnstagedPackets,
         }),
     onSnapshot: (details) => {
-      logDiagnostic("recovery-decision", details);
+      logDiagnostic("recovery-decision", {
+        ...details,
+        freshnessRejections: recovery.freshnessRejections,
+        evidenceWatermark: freshness.watermark,
+        compactionBoundaries: freshness.compactions,
+      });
     },
   });
   const { submissionGaps, unreadFindingPaths, inspectionProgress } = goalTools;
@@ -430,7 +440,13 @@ export async function runReviewGoal(
           ),
         );
       }
-      const candidate = toSubmission(submissionSchema.parse(input));
+      const parsed = submissionSchema.parse(input);
+      const { submission: candidate, limitation: stale } = freshness.finalize(
+        toSubmission(parsed),
+        parsed.findings,
+        files,
+        evidenceLedger.issued,
+      );
       if (delivery === undefined)
         logAgentEventSafely(goalIndex, logSecrets, (write) => {
           writeCompleteAgentLog(
@@ -449,6 +465,7 @@ export async function runReviewGoal(
         decision: "accepted",
         ...inspectionDetails(),
         ...recoveryDetails(),
+        ...(stale === undefined ? {} : { staleFindingPaths: stale.paths }),
         limitations: candidate.limitations,
       });
       return Promise.resolve({ content: [{ type: "text", text: "Review submission accepted." }] });
@@ -527,7 +544,7 @@ export async function runReviewGoal(
       files,
       evidenceLedger.issued,
       config.interactWithPullRequest,
-      submissionGaps(recovery.latestInput),
+      submissionGaps(recovery.latestInput).filter((gap) => gap.category !== "freshness"),
       (finding) => briefingReader.complete && unreadFindingPaths([finding]).length === 0,
       `Required inspection stopped: ${recovery.exhaustionReason ?? runner.phase}.`,
     );
@@ -594,6 +611,8 @@ export async function runReviewGoal(
                 },
           );
         });
+        if (lifecycle.compactionBoundaries > freshness.compactions)
+          freshness.markCompaction(evidenceLedger.issued);
         if (isReviewActive()) recovery.observeMessage(message, observeRejection);
         if (message.type !== "result") return;
         if (

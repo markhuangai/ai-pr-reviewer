@@ -5,12 +5,13 @@ import { globSync } from "node:fs";
 import { appendFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import type { TestContext } from "node:test";
 import { readPullRequestFilesFromSnapshots } from "../src/lib/git-changed-files.js";
 import { isRecord } from "../src/runtime/agent-logging.js";
 import { RepositoryFilePageReader } from "../src/runtime/agent-review-tools.js";
 import { runReviewGoals } from "../src/runtime/agent.js";
 import { CodexAppServer, CodexRpcError } from "../src/runtime/codex-app-server.js";
-import { ReviewEvidenceLedger } from "../src/runtime/review-assessment.js";
+import { ReviewEvidenceLedger, toolResponseDocument } from "../src/runtime/review-assessment.js";
 import { ReviewBriefingReader } from "../src/runtime/review-briefing.js";
 import {
   ReviewContextDelivery,
@@ -21,6 +22,11 @@ import {
   REVIEW_CONTEXT_PACKET_PREFIX,
   stageReviewContext,
 } from "../src/runtime/review-context-packets.js";
+import {
+  ReviewQueryReaderStore,
+  createReviewSourceTools,
+} from "../src/runtime/review-context-tools.js";
+import { RepositorySnapshot } from "../src/runtime/repository-snapshot.js";
 import { runSharedDiscovery } from "../src/runtime/shared-discovery.js";
 import {
   emptyConversation,
@@ -222,42 +228,25 @@ for (const executor of ["claude", "codex"] as const) {
         : { type: "system", subtype: "compact_boundary", sessionId };
     await append(compaction);
     await delivery.refresh();
-    assert.equal(ledger.uniqueSourceBytes, 0);
-    assert.equal(briefingReader.complete, false);
-    assert.equal(delivery.stage()?.id, packet.id);
-    assert.ok(events.includes("context-packet-compacted"));
-    if (executor === "codex") {
-      await append(
-        turnStarted,
-        message("user", packet.text),
-        message("assistant", "Replay received."),
-      );
-      await append(successfulExchange);
-    } else {
-      await append({ ...message("user", packet.text), uuid: randomUUID() });
-      await delivery.refresh(randomUUID());
-      assert.equal(ledger.uniqueSourceBytes, 0);
-      await delivery.refresh(sessionId);
-      assert.equal(ledger.uniqueSourceBytes, packet.sourceBytes);
-      await append({ type: "attachment", sessionId });
-      await delivery.refresh();
-      assert.equal(ledger.uniqueSourceBytes, packet.sourceBytes);
-    }
-    await delivery.boundary();
     assert.equal(ledger.uniqueSourceBytes, packet.sourceBytes);
+    assert.equal(briefingReader.complete, true);
+    assert.equal(delivery.stage(), undefined);
+    assert.ok(events.includes("context-packet-compacted"));
     await append(compaction);
-    assert.equal(await delivery.boundary(), true);
-    assert.equal(ledger.uniqueSourceBytes, 0);
-    assert.equal(briefingReader.complete, false);
-    const fallback = delivery.nextMessage();
-    assert.equal(fallback?.packet, false);
-    assert.match(fallback.text, /finish unread changed ranges with read_pr_diff remaining=true/u);
+    assert.equal(await delivery.boundary(), false);
+    assert.equal(ledger.uniqueSourceBytes, packet.sourceBytes);
+    assert.equal(briefingReader.complete, true);
+    assert.equal(events.filter((event) => event === "context-packet-compacted").length, 1);
+    assert.equal(events.filter((event) => event === "context-packet-queued").length, 1);
+    const cue = delivery.nextMessage();
+    assert.equal(cue?.packet, false);
+    assert.doesNotMatch(cue.text, /finish unread changed ranges/u);
     assert.equal(delivery.stage(), undefined);
   });
 }
 
 test(
-  "real Codex discovery rejects stale source cursors when packet verification is lost",
+  "real Codex discovery keeps source cursors when packet verification is lost",
   { timeout: 120_000 },
   async (t) => {
     const home = await isolatedTemporaryRoot(t);
@@ -277,7 +266,7 @@ test(
     const selection = { revision: "head", path };
     let step = 0;
     let cursor: string | undefined;
-    let rejected = false;
+    let continued = false;
     const upstream = await modelFixture(t, async ({ body }) => {
       switch (step++) {
         case 0:
@@ -300,10 +289,12 @@ test(
           return { tool: "read_repository_file", args: { ...selection, cursor } };
         case 3:
           assert.ok(
-            historyText(body).includes("The cursor's evidence was reset."),
-            "The stale cursor must return a restart instruction.",
+            !historyText(body).includes("The cursor's evidence was reset."),
+            "Retained packet credit must not invalidate an open source cursor.",
           );
-          rejected = true;
+          continued = historyDocuments(body).some(
+            (document) => document.path === path && document.page === 2,
+          );
           return {
             tool: "finish_discovery",
             args: { changeMap: "Inspect the changed text.", observations: [], unknowns: [] },
@@ -326,7 +317,7 @@ test(
     });
     t.after(() => discovery.cleanup());
     assert.equal(discovery.result.status, "completed");
-    assert.equal(rejected, true);
+    assert.equal(continued, true);
   },
 );
 
@@ -555,3 +546,215 @@ test(
     );
   },
 );
+
+async function packetSweep(t: TestContext, lines: number) {
+  const home = await isolatedTemporaryRoot(t);
+  const base = await makeReplayRepository(t);
+  await writeFile(
+    join(base.root, "bulk.txt"),
+    "retained packet credit fixture line\n".repeat(lines),
+  );
+  const headSha = await commitFixtureSnapshot(base.root, base.temporaryRoot, base.headSha);
+  const repository = { ...base, headSha, context: { ...base.context, headSha } };
+  const files = await readPullRequestFilesFromSnapshots(
+    repository.context,
+    repository.root,
+    repository.baseSha,
+  );
+  const diff = await makeDiffFromSnapshots(
+    repository.root,
+    repository.baseSha,
+    repository.headSha,
+    home,
+  );
+  t.after(() => diff.cleanup());
+  const briefingReader = new ReviewBriefingReader(
+    repository.context,
+    files,
+    emptyConversation,
+    briefing,
+  );
+  const staged = await stageReviewContext(briefingReader, diff, repository.headSha);
+  const ledger = new ReviewEvidenceLedger(
+    repository.root,
+    files,
+    { mergeBaseSha: diff.mergeBaseSha, headSha: repository.headSha },
+    diff.files,
+  );
+  const events: { event: string; detail: Record<string, unknown> }[] = [];
+  const delivery = new ReviewContextDelivery(
+    staged,
+    home,
+    briefingReader,
+    ledger,
+    (event, detail) => events.push({ event, detail }),
+  );
+  const sessionId = randomUUID();
+  const transcript = join(home, `${sessionId}.jsonl`);
+  delivery.history.attach({ executor: "claude", sessionId, path: transcript });
+  const append = (...entries: Record<string, unknown>[]) =>
+    appendFile(transcript, entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""));
+  const message = (role: string, content: string) => ({
+    type: role,
+    sessionId,
+    message: { role, content },
+  });
+  const confirmNext = async () => {
+    const packet = delivery.stage();
+    assert.ok(packet);
+    await append(message("user", packet.text), message("assistant", "Received."));
+    await delivery.refresh();
+    return packet;
+  };
+  const named = (name: string) => events.filter(({ event }) => event === name);
+  const progress = () => ({
+    bytes: ledger.uniqueSourceBytes,
+    missing: ledger.inspection.missingPaths,
+    pages: briefingReader.deliveredPages,
+    briefingComplete: briefingReader.complete,
+  });
+  return {
+    repository,
+    files,
+    diff,
+    staged,
+    ledger,
+    delivery,
+    transcript,
+    append,
+    message,
+    confirmNext,
+    named,
+    progress,
+    sessionId,
+  };
+}
+
+test("a compaction after three confirmed packets keeps their credit and queues nothing twice", async (t) => {
+  const sweep = await packetSweep(t, 9_000);
+  assert.ok(sweep.staged.packets.length >= 5);
+  const confirmed = [
+    await sweep.confirmNext(),
+    await sweep.confirmNext(),
+    await sweep.confirmNext(),
+  ];
+  assert.equal(sweep.named("context-packet-confirmed").length, 3);
+  const before = sweep.progress();
+  assert.notDeepEqual(before.missing, []);
+
+  await sweep.append({ type: "system", subtype: "compact_boundary", sessionId: sweep.sessionId });
+  assert.equal(await sweep.delivery.boundary(), true);
+  assert.deepEqual(sweep.progress(), before);
+  const [compacted, ...repeated] = sweep.named("context-packet-compacted");
+  assert.deepEqual(repeated, []);
+  assert.ok(compacted);
+  assert.equal(compacted.detail.snapshot, sweep.staged.snapshot);
+  assert.equal(compacted.detail.retained_packets, 3);
+  assert.equal(
+    compacted.detail.retained_bytes,
+    confirmed.reduce((total, packet) => total + packet.sourceBytes, 0),
+  );
+  assert.equal(Object.hasOwn(compacted.detail, "replay"), false);
+
+  const fourth = sweep.delivery.stage();
+  assert.equal(fourth?.id, sweep.staged.packets[3]?.id);
+  assert.equal(await sweep.delivery.boundary(), true);
+  const [unconfirmed] = sweep.named("context-packet-unconfirmed");
+  assert.ok(unconfirmed);
+  assert.equal(unconfirmed.detail.packet, fourth?.id);
+  assert.equal(unconfirmed.detail.reason, "no-native-receipt");
+  const fifth = sweep.delivery.stage();
+  assert.equal(fifth?.id, sweep.staged.packets[4]?.id);
+  await sweep.append({ ...sweep.message("user", fifth?.text ?? ""), uuid: randomUUID() });
+  await sweep.delivery.refresh(randomUUID());
+  assert.equal(sweep.named("context-packet-confirmed").length, 3);
+  await sweep.delivery.refresh(sweep.sessionId);
+  assert.equal(sweep.named("context-packet-confirmed").length, 4);
+
+  const queued = sweep.named("context-packet-queued").map(({ detail }) => detail.packet);
+  assert.equal(new Set(queued).size, queued.length);
+  assert.ok(
+    sweep.named("context-packet-queued").every(({ detail }) => !Object.hasOwn(detail, "replay")),
+  );
+  assert.ok(
+    !sweep
+      .named("context-packet-unconfirmed")
+      .some(({ detail }) => detail.reason === "replay-limit"),
+  );
+
+  const snapshot = new RepositorySnapshot(
+    sweep.repository.root,
+    sweep.repository.baseSha,
+    sweep.repository.headSha,
+    sweep.diff.mergeBaseSha,
+    sweep.files,
+  );
+  t.after(() => snapshot.cleanup());
+  const readers = new ReviewQueryReaderStore(() => undefined);
+  t.after(() => Promise.all(readers.cleanupOperations()));
+  const { diffTool } = createReviewSourceTools({
+    signal: undefined,
+    isActive: () => true,
+    diff: sweep.diff,
+    headSha: sweep.repository.headSha,
+    queryReaders: readers,
+    repositorySnapshot: snapshot,
+    ledger: sweep.ledger,
+  });
+  const credited = [...confirmed, fifth].flatMap((packet) => packet?.ranges ?? []);
+  let done = false;
+  let pages = 0;
+  while (!done) {
+    const page = toolResponseDocument(
+      await diffTool.handler({ paths: undefined, cursor: undefined, remaining: true }),
+    );
+    assert.ok(page && Array.isArray(page.ranges));
+    for (const range of page.ranges as { paths: string[]; start: number; end: number }[])
+      for (const packetRange of credited)
+        if (JSON.stringify(packetRange.paths) === JSON.stringify(range.paths))
+          assert.ok(
+            range.end <= packetRange.start || range.start >= packetRange.end,
+            `Remaining read ${range.start}-${range.end} repeats packet bytes ${packetRange.start}-${packetRange.end}.`,
+          );
+    done = page.done === true;
+    pages += 1;
+  }
+  assert.ok(pages > 0);
+});
+
+test("an unreadable transcript keeps granted packet credit and reports the loss once", async (t) => {
+  const sweep = await packetSweep(t, 2_000);
+  const packet = await sweep.confirmNext();
+  const before = sweep.progress();
+  await rename(sweep.transcript, `${sweep.transcript}.unavailable`);
+  await sweep.delivery.refresh();
+  await sweep.delivery.refresh();
+  assert.deepEqual(sweep.progress(), before);
+  const lost = sweep.named("context-packet-verification-unavailable");
+  assert.equal(lost.length, 1);
+  assert.equal(lost[0]?.detail.retained_packets, 1);
+  assert.equal(lost[0]?.detail.retained_bytes, packet.sourceBytes);
+  assert.deepEqual(sweep.named("context-packet-compacted"), []);
+});
+
+test("a compaction before the last packet hands over only the last packet", async (t) => {
+  const sweep = await packetSweep(t, 22_000);
+  const total = sweep.staged.packets.length;
+  assert.ok(total >= 10, `Expected at least ten packets, received ${total}.`);
+  for (let index = 0; index < total - 1; index += 1) await sweep.confirmNext();
+  const before = sweep.progress();
+  await sweep.append({ type: "system", subtype: "compact_boundary", sessionId: sweep.sessionId });
+  assert.equal(await sweep.delivery.boundary(), true);
+  assert.deepEqual(sweep.progress(), before);
+  const handoff = sweep.delivery.nextMessage();
+  assert.equal(handoff?.packet, true);
+  assert.equal(handoff.text, sweep.staged.packets.at(-1)?.text);
+  assert.equal(sweep.delivery.handoffs, 1);
+  await sweep.append(sweep.message("user", handoff.text), sweep.message("assistant", "Received."));
+  await sweep.delivery.boundary();
+  assert.deepEqual(sweep.ledger.inspection.missingPaths, []);
+  assert.equal(sweep.delivery.nextMessage()?.packet, false);
+  const queued = sweep.named("context-packet-queued").map(({ detail }) => detail.packet);
+  assert.equal(queued.length, total);
+  assert.equal(new Set(queued).size, total);
+});

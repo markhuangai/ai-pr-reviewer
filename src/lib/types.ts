@@ -254,6 +254,7 @@ export interface GoalResult {
     readonly rejectionCounts: Readonly<Record<string, number>>;
     readonly termination: string;
     readonly validationFailures?: number;
+    readonly freshnessRejections?: number;
     readonly inspectionContinuations?: number;
     readonly consecutiveNoProgress?: number;
     readonly recoveryCycles?: number;

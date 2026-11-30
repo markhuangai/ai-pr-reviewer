@@ -113,8 +113,12 @@ test("recovers completed query references after compaction without rereading sou
     assert.ok((replay.records as unknown[]).length > 0);
     const filtered = yield* recoveryState(protocol, ["review.txt"]);
     assert.ok(filtered.evidence.some((reference) => reference.id === earlier.id));
-    const result = yield* protocol.call("submit_review", recoverySubmission(earlier.id));
-    assert.equal(result.isError, undefined);
+    const stale = protocolDocument(
+      yield* protocol.call("submit_review", recoverySubmission(earlier.id)),
+    );
+    assert.deepEqual(stale.categories, ["freshness"]);
+    const submission = { ...recoverySubmission(earlier.id), findings: [] };
+    assert.equal((yield* protocol.call("submit_review", submission)).isError, undefined);
     assert.equal(sourceReads, before);
     yield protocolResult();
   });
@@ -130,8 +134,9 @@ test("recovers completed query references after compaction without rereading sou
     query,
   );
   assert.equal(result.status, "completed");
-  assert.equal(result.diagnostics?.submissionAttempts, 1);
-  assert.deepEqual(result.diagnostics?.rejectionCounts, {});
+  assert.equal(result.diagnostics?.submissionAttempts, 2);
+  assert.deepEqual(result.diagnostics?.rejectionCounts, { freshness: 1 });
+  assert.equal(result.diagnostics.freshnessRejections, 1);
   const isolated = await runReviewGoal(
     "another goal",
     1,
