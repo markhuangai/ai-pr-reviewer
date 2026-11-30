@@ -24,6 +24,7 @@ export function incompleteGoalDetails(goals: readonly GoalResult[]): string {
         "Shared discovery did not produce a map after its finishing continuation",
       "discovery-deadline": "Shared discovery reached its ten-minute deadline",
       "discovery-failed": "Shared discovery failed before the review goals could start",
+      deadline: "Configured review deadline reached",
     };
     const termination = terminationReasons[goal.diagnostics?.termination ?? ""];
     const reasons: string[] = termination === undefined ? [] : [termination];

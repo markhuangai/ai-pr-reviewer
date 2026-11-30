@@ -34,6 +34,7 @@ import type {
 import type { DiscoveryInput, SharedDiscovery, SharedReviewSeed } from "./shared-discovery.js";
 import { RepositorySnapshot, repositoryGuidanceForRun } from "./repository-snapshot.js";
 import { stageReviewContext } from "./review-context-packets.js";
+import { notStartedDeadlineResult, reviewDeadlinePassed } from "./review-deadline.js";
 import {
   MAX_REPAIR_ATTEMPTS,
   SEVERITY_VALUES,
@@ -513,6 +514,11 @@ export async function runReviewGoalsWithRunner(
       const goal = config.reviewPrompts[index];
       if (goal === undefined) return;
       throwIfAborted(signal);
+      if (reviewDeadlinePassed(config)) {
+        core.info(`Review goal ${index + 1} not started: review deadline reached.`);
+        results[index] = notStartedDeadlineResult(goal.prompt);
+        continue;
+      }
       results[index] = await runGoal(
         goal.prompt,
         index,

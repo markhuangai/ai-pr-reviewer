@@ -1481,3 +1481,105 @@ test("publishes 25 inline findings and writes overflow to the run summary", asyn
   assert.deepEqual(publicationOrder, ["summary", "review"]);
   assert.match(summary, /Finding 25/u);
 });
+
+test("a review deadline publishes completed goals as a partial review and fails the action", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const info: string[] = [];
+  t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
+    info.push(chunk.toString());
+    return true;
+  });
+  const files = [
+    {
+      path: "src/change.ts",
+      status: "modified",
+      additions: 1,
+      deletions: 0,
+      changes: 1,
+      patch: "@@ -0,0 +1 @@\n+change",
+      addedLines: new Set([1]),
+    },
+  ];
+  let request: PullRequestReviewRequest | undefined;
+  let summary = "";
+  let goalDeadline: number | undefined;
+  const startedAt = Date.now();
+  const api = {
+    ...emptyConversationApi("review-action"),
+    createReview: (_context: PullRequestContext, reviewRequest: PullRequestReviewRequest) => {
+      request = reviewRequest;
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+  const pending = runAction(
+    actionReader({
+      "review-prompts": JSON.stringify([{ prompt: "correctness" }, { prompt: "security" }]),
+      "review-deadline-minutes": "30",
+    }),
+    [],
+    {
+      createApi: () => api,
+      readEventContext: () => Promise.resolve(context),
+      createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+      readFiles: () => Promise.resolve(files),
+      runGoals: (_context, _files, _conversation, goalConfig) => {
+        goalDeadline = goalConfig.reviewDeadlineAt;
+        return Promise.resolve({
+          goals: [
+            {
+              inspection: { observedPaths: ["src/change.ts"], missingPaths: [] },
+              prompt: "correctness",
+              status: "completed",
+              submission: {
+                limitations: [],
+                summary: "done",
+                findings: [
+                  {
+                    title: "Finished goal finding",
+                    severity: "MODERATE" as const,
+                    body: "Evidence",
+                    path: "src/change.ts",
+                    line: 1,
+                  },
+                ],
+              },
+            },
+            {
+              inspection: { observedPaths: [], missingPaths: ["src/change.ts"] },
+              prompt: "security",
+              status: "failed",
+              error: "Review deadline reached.",
+              diagnostics: {
+                submissionAttempts: 0,
+                repairAttempts: 0,
+                evidenceReferences: 0,
+                rejectionCounts: {},
+                termination: "deadline",
+              },
+            },
+          ],
+        });
+      },
+      writeSummary: (summaryContext, review, goals) => {
+        summary = buildRunSummary(summaryContext, review, goals);
+        return Promise.resolve();
+      },
+    },
+  );
+
+  await assert.rejects(
+    pending,
+    /^Error: The review was posted as a partial result because one or more goals failed or remain incomplete\.$/u,
+  );
+  assert.ok(goalDeadline !== undefined);
+  assert.ok(goalDeadline >= startedAt + 30 * 60_000 && goalDeadline <= Date.now() + 30 * 60_000);
+  assert.equal(request?.event, "COMMENT");
+  assert.equal(request?.comments.length, 1);
+  assert.match(request?.body ?? "", /Configured review deadline reached/u);
+  assert.match(summary, /Configured review deadline reached/u);
+  assert.match(
+    info.join(""),
+    /Review deadline: 30 min; goal sessions stop at \d{4}-\d\d-\d\dT[\d:.]+Z; wrap-up cue from \d{4}-\d\d-\d\dT[\d:.]+Z\./u,
+  );
+});

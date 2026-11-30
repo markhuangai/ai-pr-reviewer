@@ -78,6 +78,8 @@ export interface ReviewConfig {
   readonly interactWithPullRequest: boolean;
   readonly pullRequestUrl?: string;
   readonly mcpServers: Readonly<Record<string, HttpMcpServer>>;
+  readonly reviewDeadlineMinutes?: number;
+  readonly reviewDeadlineAt?: number;
 }
 
 export interface PullRequestLocator {

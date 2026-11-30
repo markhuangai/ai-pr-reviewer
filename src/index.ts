@@ -43,6 +43,7 @@ import {
 } from "./lib/review-lifecycle.js";
 import { runReviewGoals } from "./runtime/agent.js";
 import { runResolutionVerifiers, type ResolutionQuery } from "./runtime/resolution-session.js";
+import { reviewDeadlineFrom, reviewDeadlineSummary } from "./runtime/review-deadline.js";
 import {
   createPullRequestWorkspace,
   type PullRequestWorkspace,
@@ -233,6 +234,7 @@ export async function runAction(
     context: actionDiagnosticContext(),
   }),
 ): Promise<ReviewRunResult> {
+  const startedAt = Date.now();
   const environmentInputSecrets = Object.entries(process.env)
     .filter(([key]) => key.startsWith("INPUT_"))
     .map(([, value]) => value ?? "");
@@ -534,6 +536,11 @@ export async function runAction(
           body: redact(issue.body, secrets),
         })),
       };
+      const deadline =
+        config.reviewDeadlineMinutes === undefined
+          ? undefined
+          : reviewDeadlineFrom(startedAt, config.reviewDeadlineMinutes);
+      if (deadline !== undefined) core.info(reviewDeadlineSummary(deadline));
       const run = await diagnostics.withSpan(
         actionDescriptor(
           "review",
@@ -545,7 +552,7 @@ export async function runAction(
             redactedContext,
             files,
             redactedConversation,
-            config,
+            deadline === undefined ? config : { ...config, reviewDeadlineAt: deadline.at },
             preparedContextFiles.filesByGoal,
             workspace,
             undefined,

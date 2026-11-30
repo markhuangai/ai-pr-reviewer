@@ -632,3 +632,26 @@ test("secret candidates retain original endpoint spellings and JSON-escaped form
   assert.ok(candidates.includes(JSON.stringify(original).slice(1, -1)));
   assert.ok(candidates.includes(config.aiBaseUrl));
 });
+
+test("review-deadline-minutes is optional and bounded to whole minutes from 5 to 360", () => {
+  const values = {
+    "github-pat": "token",
+    "ai-base-url": "https://ai.example.test",
+    "ai-secret": "key",
+    model: "review-model",
+    "review-prompts": '[{"prompt":"Review"}]',
+  };
+  const unset = readReviewConfig(reader(values));
+  assert.equal(unset.reviewDeadlineMinutes, undefined);
+  assert.equal(Object.hasOwn(unset, "reviewDeadlineMinutes"), false);
+  assert.equal(
+    readReviewConfig(reader({ ...values, "review-deadline-minutes": " 40 " }))
+      .reviewDeadlineMinutes,
+    40,
+  );
+  for (const invalid of ["4", "361", "abc", "1.5"])
+    assert.throws(
+      () => readReviewConfig(reader({ ...values, "review-deadline-minutes": invalid })),
+      /^Error: Input 'review-deadline-minutes' must be an integer between 5 and 360\.$/u,
+    );
+});
