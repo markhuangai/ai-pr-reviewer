@@ -20,6 +20,7 @@ import {
 } from "../src/runtime/review-context-delivery.js";
 import {
   REVIEW_CONTEXT_PACKET_PREFIX,
+  REVIEW_CONTEXT_WIRE_BYTES,
   stageReviewContext,
 } from "../src/runtime/review-context-packets.js";
 import {
@@ -50,7 +51,7 @@ const briefing = { linkedIssues: [], linkedIssueReferencesTruncated: false };
 
 test("startup packet staging obeys count and wire limits across a partial failure", async (t) => {
   const home = await isolatedTemporaryRoot(t);
-  const diff = await makeReviewDiff(t, "+start-up fixture data\n".repeat(7_400));
+  const diff = await makeReviewDiff(t, "+start-up fixture data\n".repeat(16_000));
   const reader = new ReviewBriefingReader(goalContext, [], emptyConversation, briefing);
   const prepared = await stageReviewContext(reader, diff, goalContext.headSha);
   const ledger = new ReviewEvidenceLedger(
@@ -59,26 +60,82 @@ test("startup packet staging obeys count and wire limits across a partial failur
     { mergeBaseSha: diff.mergeBaseSha, headSha: goalContext.headSha },
     diff.files,
   );
-  const delivery = new ReviewContextDelivery(prepared, home, reader, ledger, () => undefined);
-  const [first, second, third] = prepared.packets;
-  assert.ok(first && second && third);
-  assert.equal(delivery.stageStartupPacket(2, first.wireBytes - 1), undefined);
+  const events: { event: string; detail: Record<string, unknown> }[] = [];
+  const delivery = new ReviewContextDelivery(prepared, home, reader, ledger, (event, detail) =>
+    events.push({ event, detail }),
+  );
+  const [first, second, third, fourth, fifth, sixth] = prepared.packets;
+  assert.ok(first && second && third && fourth && fifth && sixth);
+  assert.equal(STARTUP_PRELOAD_PACKETS, 4);
+  assert.equal(STARTUP_PRELOAD_WIRE_BYTES, 4 * REVIEW_CONTEXT_WIRE_BYTES);
+  assert.equal(delivery.stageStartupPacket(4, first.wireBytes - 1), undefined);
   assert.equal(delivery.stageStartupPacket(), first);
   assert.equal(delivery.stage(), undefined);
-  assert.equal(delivery.stageStartupPacket(2, first.wireBytes + second.wireBytes - 1), undefined);
+  assert.equal(delivery.stageStartupPacket(1), undefined);
+  assert.equal(delivery.stageStartupPacket(4, first.wireBytes + second.wireBytes - 1), undefined);
   assert.equal(delivery.stageStartupPacket(), second);
-  assert.equal(STARTUP_PRELOAD_PACKETS, 2);
-  assert.ok(first.wireBytes + second.wireBytes <= STARTUP_PRELOAD_WIRE_BYTES);
   delivery.deferInFlight(second.id);
-  assert.equal(delivery.stageStartupPacket(), undefined);
+  assert.equal(delivery.stageStartupPacket(), third);
+  assert.equal(delivery.stageStartupPacket(), fourth);
+  assert.equal(
+    delivery.stageStartupPacket(),
+    undefined,
+    "The fourth staged packet reaches the cap.",
+  );
+  assert.ok(first.wireBytes + third.wireBytes + fourth.wireBytes <= STARTUP_PRELOAD_WIRE_BYTES);
   assert.equal(
     delivery.stage(),
     undefined,
-    "Deferring the second packet preserves the first in flight.",
+    "Deferring the second packet preserves the others in flight.",
   );
+  assert.equal(events.filter(({ event }) => event === "context-startup-preload").length, 1);
   assert.equal(delivery.hasUnstagedPackets, true);
   await delivery.boundary();
-  assert.equal(delivery.stage(), third);
+  assert.equal(delivery.stage(), fifth);
+});
+
+test("a five-packet context preloads four packets and hands over one", async (t) => {
+  const home = await isolatedTemporaryRoot(t);
+  const diff = await makeReviewDiff(t, "+five packet fixture data\n".repeat(16_000));
+  const reader = new ReviewBriefingReader(goalContext, [], emptyConversation, briefing);
+  const staged = await stageReviewContext(reader, diff, goalContext.headSha);
+  assert.ok(staged.packets.length >= 5);
+  const prepared = { ...staged, packets: staged.packets.slice(0, 5) };
+  const ledger = new ReviewEvidenceLedger(
+    home,
+    [],
+    { mergeBaseSha: diff.mergeBaseSha, headSha: goalContext.headSha },
+    diff.files,
+  );
+  const events: { event: string; detail: Record<string, unknown> }[] = [];
+  const delivery = new ReviewContextDelivery(prepared, home, reader, ledger, (event, detail) =>
+    events.push({ event, detail }),
+  );
+  const preloaded: string[] = [];
+  for (let packet = delivery.stageStartupPacket(); packet; packet = delivery.stageStartupPacket())
+    preloaded.push(packet.id);
+  assert.deepEqual(
+    preloaded,
+    prepared.packets.slice(0, 4).map(({ id }) => id),
+  );
+  const startup = events.filter(({ event }) => event === "context-startup-preload");
+  assert.deepEqual(
+    startup.map(({ detail }) => detail),
+    [
+      {
+        snapshot: prepared.snapshot,
+        packets: 4,
+        wire_bytes: prepared.packets.slice(0, 4).reduce((sum, packet) => sum + packet.wireBytes, 0),
+        cap_packets: 4,
+        cap_wire_bytes: STARTUP_PRELOAD_WIRE_BYTES,
+        remaining_packets: 1,
+      },
+    ],
+  );
+  await delivery.boundary();
+  const handoff = delivery.nextMessage();
+  assert.equal(handoff?.text, prepared.packets[4]?.text);
+  assert.equal(delivery.handoffs, 1);
 });
 
 test("a staging read failure leaves the immutable diff readable through paged fallback", async (t) => {
@@ -331,7 +388,7 @@ test(
     });
     await writeFile(
       join(repository.root, "overflow.txt"),
-      `${"overflow fallback fixture ".repeat(5)}\n`.repeat(1_350),
+      `${"overflow fallback fixture ".repeat(5)}\n`.repeat(2_700),
     );
     const context = {
       ...repository.context,
@@ -394,15 +451,16 @@ test(
               item.text.slice(REVIEW_CONTEXT_PACKET_PREFIX.length),
             );
             assert.ok(isRecord(packet) && typeof packet.id === "string");
-            assert.equal(packet.more, false);
-            assert.ok(packet.id.endsWith(":4"));
-            rejectedPacket = packet.id;
-            return request
-              .call(this, method, { ...params, threadId: randomUUID() }, timeout)
-              .catch((error: unknown) => {
-                assert.ok(error instanceof CodexRpcError);
-                throw error;
-              });
+            assert.ok(!/:[1-5]$/u.test(packet.id), "Four packets are preloaded after the first.");
+            if (packet.more === false) {
+              rejectedPacket = packet.id;
+              return request
+                .call(this, method, { ...params, threadId: randomUUID() }, timeout)
+                .catch((error: unknown) => {
+                  assert.ok(error instanceof CodexRpcError);
+                  throw error;
+                });
+            }
           }
         }
         return request.call(this, method, params, timeout);

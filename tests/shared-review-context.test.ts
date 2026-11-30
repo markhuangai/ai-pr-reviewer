@@ -153,6 +153,8 @@ for (const executor of ["claude", "codex"] as const) {
         await writeFile(join(root, "rename.txt"), "renamed stable fixture\n".repeat(15));
       });
       const fixtureMarker = "SHARED_OVERFLOW_MARKER_ç";
+      const preloaded = executor === "claude" ? ["1", "2", "3"] : ["1", "2", "3", "4", "5"];
+      const startupLines = executor === "claude" ? 460 : 1_000;
       const lateMarker = "SHARED_LATE_FILE_MARKER";
       const output: string[] = [];
       const emit = process.stdout.write.bind(process.stdout);
@@ -179,7 +181,7 @@ for (const executor of ["claude", "codex"] as const) {
         if (startup || overflow)
           await writeFile(
             join(repository.root, "middle.txt"),
-            `${fixtureMarker}${"0123456789".repeat(18)}\n`.repeat(startup ? 460 : 770),
+            `${fixtureMarker}${"0123456789".repeat(18)}\n`.repeat(startup ? startupLines : 1_500),
           );
         if (overflow) {
           await rename(join(repository.root, "rename.txt"), join(repository.root, "renamed.txt"));
@@ -276,11 +278,12 @@ for (const executor of ["claude", "codex"] as const) {
             } else {
               const packet = packets.at(-1);
               assert.ok(packet, "Every goal must see raw evidence at activation.");
-              if (startup) {
+              if (startup || (overflow && seenPackets[index]?.size === 0))
                 assert.deepEqual(
                   packets.map(({ id }) => String(id).split(":").at(-1)),
-                  ["1", "2", "3"],
+                  preloaded,
                 );
+              if (startup) {
                 assert.equal(packet.more, false);
                 const diff = index === 0;
                 if (!seenPackets[index]?.has(packet.id)) {

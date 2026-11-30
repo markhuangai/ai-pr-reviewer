@@ -12,7 +12,9 @@ import {
 } from "./review-context-packets.js";
 import { tool } from "./review-tool.js";
 
-export const STARTUP_PRELOAD_PACKETS = 2;
+export const STARTUP_PRELOAD_PACKETS = 4;
+// The Claude CLI merges consecutive shouldQuery:false appends into the next querying message, and more than two lost packet receipts in testing.
+export const CLAUDE_STARTUP_PRELOAD_PACKETS = 2;
 export const STARTUP_PRELOAD_WIRE_BYTES = STARTUP_PRELOAD_PACKETS * REVIEW_CONTEXT_WIRE_BYTES;
 
 export class ReviewContextDelivery {
@@ -22,6 +24,7 @@ export class ReviewContextDelivery {
   private readonly inFlight = new Map<string, ReviewContextPacket>();
   private startupPackets = 0;
   private startupWireBytes = 0;
+  private startupReported = false;
   private readonly attempted = new Set<string>();
   private readonly deferred = new Set<string>();
   private refreshOperation: Promise<void> = Promise.resolve();
@@ -69,16 +72,33 @@ export class ReviewContextDelivery {
     maxPackets = STARTUP_PRELOAD_PACKETS,
     maxWireBytes = STARTUP_PRELOAD_WIRE_BYTES,
   ): ReviewContextPacket | undefined {
-    if (this.startupPackets >= Math.min(maxPackets, STARTUP_PRELOAD_PACKETS)) return undefined;
-    const packet = this.nextUnstagedPacket();
-    if (
-      packet === undefined ||
-      this.startupWireBytes + packet.wireBytes > Math.min(maxWireBytes, STARTUP_PRELOAD_WIRE_BYTES)
-    )
-      return undefined;
-    this.startupPackets++;
-    this.startupWireBytes += packet.wireBytes;
-    return this.queue(packet);
+    const capPackets = Math.min(maxPackets, STARTUP_PRELOAD_PACKETS);
+    const capWireBytes = Math.min(maxWireBytes, STARTUP_PRELOAD_WIRE_BYTES);
+    const packet = this.startupPackets < capPackets ? this.nextUnstagedPacket() : undefined;
+    const fits = packet !== undefined && this.startupWireBytes + packet.wireBytes <= capWireBytes;
+    if (fits) {
+      this.startupPackets++;
+      this.startupWireBytes += packet.wireBytes;
+    }
+    const queued = fits ? this.queue(packet) : undefined;
+    if (queued === undefined || this.startupPackets >= capPackets)
+      this.reportStartup(capPackets, capWireBytes);
+    return queued;
+  }
+
+  private reportStartup(capPackets: number, capWireBytes: number): void {
+    if (this.startupReported) return;
+    this.startupReported = true;
+    this.log("context-startup-preload", {
+      snapshot: this.prepared.snapshot,
+      packets: this.startupPackets,
+      wire_bytes: this.startupWireBytes,
+      cap_packets: capPackets,
+      cap_wire_bytes: capWireBytes,
+      remaining_packets: this.prepared.packets.filter(
+        ({ id }) => !this.confirmed.has(id) && !this.deferred.has(id) && !this.inFlight.has(id),
+      ).length,
+    });
   }
 
   deferInFlight(packetId: string, reason = "no-native-receipt"): void {
